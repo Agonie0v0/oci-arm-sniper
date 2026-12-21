@@ -17,6 +17,7 @@ import {
   Play,
   Plus,
   Radar,
+  RefreshCw,
   Send,
   Server,
   Shield,
@@ -52,7 +53,7 @@ import type { SseState } from './components/LogTerminal';
 import { formatCountdownMs, formatElapsedFromIso } from './utils/format';
 
 export type TabKey = 'dashboard' | 'presets' | 'account' | 'notify';
-type BusyAction = 'start' | 'stop' | 'probe' | 'preflight' | null;
+type BusyAction = 'start' | 'restart' | 'stop' | 'probe' | 'preflight' | null;
 
 const SEGMENT_TABS: Array<{
   key: TabKey;
@@ -281,6 +282,7 @@ export default function App() {
   const [activatingPresetId, setActivatingPresetId] = useState<string | null>(
     null
   );
+  const [runningPresetDirty, setRunningPresetDirty] = useState(false);
   const [createNewSignal, setCreateNewSignal] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -307,6 +309,28 @@ export default function App() {
       config.presets.find((p) => p.id === config.active_preset_id) ?? null
     );
   }, [config]);
+
+  const runningPreset = useMemo<Preset | null>(() => {
+    if (!isRunning || !config || !status.active_preset_id) return null;
+    return (
+      config.presets.find((p) => p.id === status.active_preset_id) ?? null
+    );
+  }, [config, isRunning, status.active_preset_id]);
+
+  // While sniping is active, Hero displays the actually running preset so switching
+  // selection in the sidebar never misleads or interrupts the running job.
+  const heroPreset = isRunning && runningPreset ? runningPreset : activePreset;
+  const hasDifferentSelected =
+    isRunning &&
+    Boolean(activePreset) &&
+    Boolean(status.active_preset_id) &&
+    activePreset!.id !== status.active_preset_id;
+
+  useEffect(() => {
+    if (!isRunning) {
+      setRunningPresetDirty(false);
+    }
+  }, [isRunning]);
 
   const pushToast = useCallback(
     (kind: ToastKind, title: string, detail?: string) => {
@@ -499,19 +523,17 @@ export default function App() {
 
       setActivatingPresetId(preset.id);
       try {
-        const res = await api.activatePreset(preset.id);
+        await api.activatePreset(preset.id);
         await refreshConfig();
-        try {
-          const latestStatus = await api.getSniperStatus();
-          setStatus(latestStatus);
-        } catch {
-          // status will also sync via SSE
+        if (isRunning && status.active_preset_id && preset.id !== status.active_preset_id) {
+          pushToast(
+            'info',
+            `已选中方案「${preset.name}」`,
+            `后台原任务不受影响，仍在抢「${runningPreset?.name || status.active_preset_name || '原方案'}」`
+          );
+        } else {
+          pushToast('success', `已选中方案「${preset.name}」`);
         }
-        pushToast(
-          'success',
-          `已激活方案「${preset.name}」`,
-          res.restarted ? '运行中的抢机引擎已自动按新方案重启' : undefined
-        );
       } catch (err) {
         pushToast(
           'error',
@@ -522,7 +544,16 @@ export default function App() {
         setActivatingPresetId(null);
       }
     },
-    [activatingPresetId, config?.active_preset_id, pushToast, refreshConfig]
+    [
+      activatingPresetId,
+      config?.active_preset_id,
+      isRunning,
+      pushToast,
+      refreshConfig,
+      runningPreset?.name,
+      status.active_preset_id,
+      status.active_preset_name,
+    ]
   );
 
   const handleAddPreset = useCallback(() => {
@@ -535,6 +566,7 @@ export default function App() {
     try {
       const next = await api.startSniper();
       setStatus(next);
+      setRunningPresetDirty(false);
       pushToast(
         'success',
         '抢机引擎已启动',
@@ -552,11 +584,35 @@ export default function App() {
     }
   }, [activePreset, pushToast, refreshRateStatus]);
 
+  const handleRestart = useCallback(async () => {
+    setBusyAction('restart');
+    try {
+      const next = await api.restartSniper();
+      setStatus(next);
+      setRunningPresetDirty(false);
+      pushToast(
+        'success',
+        '已按当前选中方案重启抢机',
+        activePreset ? `当前运行：${activePreset.name}` : undefined
+      );
+    } catch (err) {
+      pushToast(
+        'error',
+        '切换/重启失败（原任务未被打断）',
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setBusyAction(null);
+      void refreshRateStatus();
+    }
+  }, [activePreset, pushToast, refreshRateStatus]);
+
   const handleStop = useCallback(async () => {
     setBusyAction('stop');
     try {
       const next = await api.stopSniper();
       setStatus(next);
+      setRunningPresetDirty(false);
       pushToast('info', '已停止抢机任务');
     } catch (err) {
       pushToast(
@@ -695,10 +751,10 @@ export default function App() {
     config?.oci.has_private_key && config?.oci.tenancy_ocid
   );
   const presetReady = Boolean(
-    activePreset &&
-      activePreset.subnet_id &&
-      activePreset.image_id &&
-      (activePreset.availability_domains?.length ?? 0) > 0
+    heroPreset &&
+      heroPreset.subnet_id &&
+      heroPreset.image_id &&
+      (heroPreset.availability_domains?.length ?? 0) > 0
   );
   const instanceReady =
     status.state === 'succeeded' || Boolean(status.result);
@@ -739,11 +795,11 @@ export default function App() {
         ? 'bg-amber-500 dark:bg-amber-400'
         : 'bg-rose-500 dark:bg-rose-400';
 
-  const adCount = activePreset?.availability_domains?.length ?? 0;
+  const adCount = heroPreset?.availability_domains?.length ?? 0;
   const telegramEnabled = Boolean(config?.notify.telegram.enabled);
   const wecomEnabled = Boolean(config?.notify.wecom.enabled);
-  const assignPublicIp = Boolean(activePreset?.assign_public_ip);
-  const assignIpv6Ip = Boolean(activePreset?.assign_ipv6_ip);
+  const assignPublicIp = Boolean(heroPreset?.assign_public_ip);
+  const assignIpv6Ip = Boolean(heroPreset?.assign_ipv6_ip);
 
   const pipelineHeadline =
     status.state === 'succeeded' || status.result
@@ -857,7 +913,9 @@ export default function App() {
           ) : (
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-1">
               {presets.map((preset) => {
-                const isActive = preset.id === config?.active_preset_id;
+                const isSelected = preset.id === config?.active_preset_id;
+                const isPresetRunning =
+                  isRunning && status.active_preset_id === preset.id;
                 const isActivating = activatingPresetId === preset.id;
                 return (
                   <button
@@ -866,16 +924,20 @@ export default function App() {
                     onClick={() => void handleSelectPreset(preset)}
                     disabled={Boolean(activatingPresetId)}
                     className={`glass-card-sm group flex w-full items-center gap-2.5 p-3 text-left ${
-                      isActive
+                      isSelected
                         ? 'border-indigo-200/80 bg-indigo-100/70 dark:border-indigo-400/35 dark:bg-indigo-500/20'
-                        : 'hover:border-white hover:bg-white/90 dark:hover:border-white/20 dark:hover:bg-slate-900/75'
+                        : isPresetRunning
+                          ? 'border-emerald-300/80 bg-emerald-50/70 dark:border-emerald-400/30 dark:bg-emerald-500/[0.12]'
+                          : 'hover:border-white hover:bg-white/90 dark:hover:border-white/20 dark:hover:bg-slate-900/75'
                     }`}
                   >
                     <div
                       className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-colors ${
-                        isActive
-                          ? 'bg-indigo-500/15 text-indigo-600 dark:bg-indigo-400/20 dark:text-indigo-200'
-                          : 'bg-indigo-500/10 text-indigo-500 group-hover:bg-indigo-500/15 dark:bg-indigo-400/10 dark:text-indigo-300'
+                        isPresetRunning
+                          ? 'bg-emerald-500/15 text-emerald-600 dark:bg-emerald-400/20 dark:text-emerald-300'
+                          : isSelected
+                            ? 'bg-indigo-500/15 text-indigo-600 dark:bg-indigo-400/20 dark:text-indigo-200'
+                            : 'bg-indigo-500/10 text-indigo-500 group-hover:bg-indigo-500/15 dark:bg-indigo-400/10 dark:text-indigo-300'
                       }`}
                     >
                       <Server className="h-4 w-4" />
@@ -888,7 +950,7 @@ export default function App() {
                         {preset.region || 'ap-tokyo-1'} · {preset.ocpus}C{' '}
                         {preset.memory_in_gbs}G
                       </div>
-                      {(isActivating || isActive) && (
+                      {(isActivating || isPresetRunning || isSelected) && (
                         <div className="mt-1 flex items-center gap-1.5 text-[11px]">
                           {isActivating ? (
                             <>
@@ -897,11 +959,32 @@ export default function App() {
                                 切换中...
                               </span>
                             </>
+                          ) : isPresetRunning ? (
+                            <>
+                              <span
+                                className={`h-1.5 w-1.5 rounded-full animate-pulse ${
+                                  status.state === 'cooling_429'
+                                    ? 'bg-amber-500 dark:bg-amber-400'
+                                    : 'bg-emerald-500 dark:bg-emerald-400'
+                                }`}
+                              />
+                              <span
+                                className={`font-medium ${
+                                  status.state === 'cooling_429'
+                                    ? 'text-amber-700 dark:text-amber-300'
+                                    : 'text-emerald-700 dark:text-emerald-300'
+                                }`}
+                              >
+                                {status.state === 'cooling_429'
+                                  ? '429 冷却中'
+                                  : '抢机中'}
+                              </span>
+                            </>
                           ) : (
                             <>
-                              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400" />
-                              <span className="font-medium text-emerald-700 dark:text-emerald-300">
-                                当前激活
+                              <span className="h-1.5 w-1.5 rounded-full bg-indigo-500 dark:bg-indigo-400" />
+                              <span className="font-medium text-indigo-700 dark:text-indigo-300">
+                                {isRunning ? '已选中（未启动）' : '默认方案'}
                               </span>
                             </>
                           )}
@@ -936,11 +1019,11 @@ export default function App() {
                 </div>
                 <div className="min-w-0">
                   <h1 className="truncate text-lg font-bold tracking-tight text-slate-900 dark:text-white">
-                    {activePreset?.name || '尚未选择方案'}
+                    {heroPreset?.name || '尚未选择方案'}
                   </h1>
                   <p className="truncate text-xs text-slate-500 dark:text-slate-400">
-                    {activePreset
-                      ? `${activePreset.region || config?.oci.region || '未设置区域'} · ${activePreset.shape || 'VM.Standard.A1.Flex'} · ${activePreset.display_name || '未命名实例'}`
+                    {heroPreset
+                      ? `${heroPreset.region || config?.oci.region || '未设置区域'} · ${heroPreset.shape || 'VM.Standard.A1.Flex'} · ${heroPreset.display_name || '未命名实例'}`
                       : '请选择或新建方案'}
                   </p>
                 </div>
@@ -1034,6 +1117,35 @@ export default function App() {
                 </button>
               </div>
             </div>
+
+            {/* Explicit Switch / Apply Notice Bar (never auto-interrupts running job) */}
+            {(hasDifferentSelected || (isRunning && runningPresetDirty)) && (
+              <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-indigo-200/80 bg-indigo-50/75 px-3.5 py-2.5 text-xs text-indigo-900 dark:border-indigo-400/25 dark:bg-indigo-500/[0.12] dark:text-indigo-100">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-indigo-500 dark:bg-indigo-400" />
+                  <span className="truncate">
+                    {hasDifferentSelected
+                      ? `后台仍在抢「${runningPreset?.name || status.active_preset_name}」，当前仅选中「${activePreset?.name}」（未打断原任务）`
+                      : '当前运行中的方案配置已保存，现有任务仍按旧参数运行'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleRestart()}
+                  disabled={busyAction !== null}
+                  className="btn-primary !rounded-xl !px-3 !py-1 !text-[11px]"
+                >
+                  {busyAction === 'restart' ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3 w-3" />
+                  )}
+                  {hasDifferentSelected
+                    ? `改抢「${activePreset?.name}」`
+                    : '应用新配置并重启'}
+                </button>
+              </div>
+            )}
 
             {/* Hero Inner 2-Column Insets */}
             <div className="mt-4 grid grid-cols-1 gap-3.5 lg:grid-cols-12">
@@ -1251,8 +1363,8 @@ export default function App() {
                       目标规格
                     </dt>
                     <dd className="font-mono font-medium text-slate-800 dark:text-slate-100">
-                      {activePreset
-                        ? `${activePreset.ocpus} OCPU / ${activePreset.memory_in_gbs} GB / ${activePreset.boot_volume_size_in_gbs} GB`
+                      {heroPreset
+                        ? `${heroPreset.ocpus} OCPU / ${heroPreset.memory_in_gbs} GB / ${heroPreset.boot_volume_size_in_gbs} GB`
                         : '未配置'}
                     </dd>
                   </div>
@@ -1261,8 +1373,8 @@ export default function App() {
                       探测间隔
                     </dt>
                     <dd className="font-mono font-medium text-slate-800 dark:text-slate-100">
-                      {activePreset
-                        ? `${activePreset.retry.min_interval_sec}~${activePreset.retry.max_interval_sec} 秒`
+                      {heroPreset
+                        ? `${heroPreset.retry.min_interval_sec}~${heroPreset.retry.max_interval_sec} 秒`
                         : '—'}
                     </dd>
                   </div>
@@ -1338,6 +1450,11 @@ export default function App() {
               <PresetsPage
                 config={config}
                 createNewSignal={createNewSignal}
+                runningPresetId={isRunning ? status.active_preset_id : ''}
+                runningPresetDirty={runningPresetDirty}
+                restartingSniper={busyAction === 'restart'}
+                onPresetSavedAffectsRunning={() => setRunningPresetDirty(true)}
+                onRestartSniper={handleRestart}
                 onRefreshConfig={refreshConfig}
                 onToast={pushToast}
               />

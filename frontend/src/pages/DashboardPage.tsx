@@ -36,6 +36,7 @@ import {
   formatCountdownMs,
   formatDateTime,
   formatElapsedFromIso,
+  formatFriendlyNotice,
 } from '../utils/format';
 
 export interface DashboardPageProps {
@@ -92,12 +93,24 @@ export function DashboardPage({
   const activePreset = useMemo(() => {
     if (!config) return null;
     const list = config.presets ?? [];
+    if (isRunning && status.active_preset_id) {
+      return (
+        list.find((p) => p.id === status.active_preset_id) ??
+        list.find((p) => p.id === config.active_preset_id) ??
+        null
+      );
+    }
     return (
       list.find((p) => p.id === config.active_preset_id) ??
       list.find((p) => p.id === status.active_preset_id) ??
       null
     );
-  }, [config, status.active_preset_id]);
+  }, [config, isRunning, status.active_preset_id]);
+
+  const friendlyNotice = useMemo(
+    () => formatFriendlyNotice(status.last_error),
+    [status.last_error]
+  );
 
   const availabilityDomains = activePreset?.availability_domains ?? [];
   const preflightChecks = preflight?.checks ?? [];
@@ -239,17 +252,37 @@ export function DashboardPage({
   return (
     <div className="space-y-4">
       {/* Optional Last Error Notice */}
-      {status.last_error && status.state !== 'succeeded' && (
+      {friendlyNotice && status.state !== 'succeeded' && (
         <div
           role="status"
-          className="flex items-start gap-3 rounded-2xl border border-amber-300/80 bg-amber-50/80 px-4 py-3 text-xs text-amber-900 shadow-sm backdrop-blur-xl dark:border-amber-400/25 dark:bg-amber-500/[0.12] dark:text-amber-100"
+          className={`flex items-start gap-3 rounded-2xl border px-4 py-3 text-xs shadow-sm backdrop-blur-xl ${
+            status.state === 'stopped_error'
+              ? 'border-rose-300/80 bg-rose-50/85 text-rose-900 dark:border-rose-400/30 dark:bg-rose-500/[0.12] dark:text-rose-100'
+              : 'border-amber-300/80 bg-amber-50/80 text-amber-900 dark:border-amber-400/25 dark:bg-amber-500/[0.12] dark:text-amber-100'
+          }`}
         >
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-          <div className="min-w-0 flex-1 break-all leading-relaxed">
-            <span className="font-semibold text-amber-800 dark:text-amber-300">
-              最近返回信息：
+          <AlertTriangle
+            className={`mt-0.5 h-4 w-4 shrink-0 ${
+              status.state === 'stopped_error'
+                ? 'text-rose-600 dark:text-rose-400'
+                : 'text-amber-600 dark:text-amber-400'
+            }`}
+          />
+          <div className="min-w-0 flex-1 break-words leading-relaxed">
+            <span
+              className={`font-semibold ${
+                status.state === 'stopped_error'
+                  ? 'text-rose-800 dark:text-rose-300'
+                  : 'text-amber-800 dark:text-amber-300'
+              }`}
+            >
+              {status.state === 'stopped_error'
+                ? '异常停止原因：'
+                : status.state === 'cooling_429'
+                  ? '限流提示：'
+                  : '当前状态提示：'}
             </span>
-            {status.last_error}
+            {friendlyNotice}
           </div>
         </div>
       )}
@@ -579,7 +612,8 @@ export function DashboardPage({
                             </span>
                           </div>
                           <p className="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">
-                            激活方案：{activePreset.name}
+                            {isRunning ? '当前抢机方案：' : '默认方案：'}
+                            {activePreset.name}
                             {presets.length > 1
                               ? `（共 ${presets.length} 套方案）`
                               : ''}

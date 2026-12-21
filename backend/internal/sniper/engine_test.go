@@ -524,8 +524,11 @@ func TestEngine_FatalErrorStopsImmediately(t *testing.T) {
 	if st.Attempts != 1 {
 		t.Fatalf("expected 1 attempt before immediate stop, got %d", st.Attempts)
 	}
-	if !strings.Contains(st.LastError, "NotAuthenticated") || !strings.Contains(st.LastError, "opc-req-999") {
-		t.Fatalf("expected error details in LastError, got %q", st.LastError)
+	if !strings.Contains(st.LastError, "甲骨文身份认证失败") || !strings.Contains(st.LastError, "401") {
+		t.Fatalf("expected friendly Chinese 401 error in LastError, got %q", st.LastError)
+	}
+	if strings.Contains(st.LastError, "opc-req-999") {
+		t.Fatalf("did not expect raw opc-request-id noise in LastError, got %q", st.LastError)
 	}
 	if len(clock.Sleeps()) != 0 {
 		t.Fatalf("expected no sleeps on fatal error, got %v", clock.Sleeps())
@@ -799,10 +802,10 @@ func TestEngine_HotRestartIfRunningUsesUpdatedPreset(t *testing.T) {
 		t.Fatalf("expected factory regions [ap-tokyo-1 ap-osaka-1], got %v", gotRegions)
 	}
 
-	// Verify hot-restart log message was emitted.
+	// Verify restart log message was emitted.
 	foundLog := false
 	for _, entry := range hub.Recent(0) {
-		if strings.Contains(entry.Message, "配置已更新，正在按新参数自动重启抢机任务") {
+		if strings.Contains(entry.Message, "重启抢机任务") {
 			foundLog = true
 			break
 		}
@@ -1279,5 +1282,75 @@ func TestEngine_ProbeOnceBlockedDuring429Cooldown(t *testing.T) {
 	}
 	if eng.Status().State != config.StateCooling429 {
 		t.Fatalf("expected engine to remain in StateCooling429, got %s", eng.Status().State)
+	}
+}
+
+func TestAttemptError_FriendlyMessage(t *testing.T) {
+	cases := []struct {
+		name     string
+		ae       *AttemptError
+		contains string
+	}{
+		{
+			name: "capacity",
+			ae: &AttemptError{
+				Kind:         ErrKindCapacity,
+				StatusCode:   500,
+				Code:         "InternalError",
+				Message:      "Out of host capacity.",
+				OpcRequestID: "abc/def",
+			},
+			contains: "当前可用区暂时缺货",
+		},
+		{
+			name: "rate_limit",
+			ae: &AttemptError{
+				Kind:       ErrKindRateLimit,
+				StatusCode: 429,
+				Code:       "TooManyRequests",
+				Message:    "Too many requests for the user",
+			},
+			contains: "触发甲骨文接口限流",
+		},
+		{
+			name: "network_timeout",
+			ae: &AttemptError{
+				Kind:    ErrKindNetwork,
+				Message: "context deadline exceeded",
+			},
+			contains: "连接甲骨文服务器超时",
+		},
+		{
+			name: "fatal_limit",
+			ae: &AttemptError{
+				Kind:       ErrKindFatal,
+				StatusCode: 400,
+				Code:       "LimitExceeded",
+				Message:    "Service limit reached",
+			},
+			contains: "账号资源配额已满",
+		},
+		{
+			name: "fatal_ipv6",
+			ae: &AttemptError{
+				Kind:       ErrKindFatal,
+				StatusCode: 400,
+				Code:       "InvalidParameter",
+				Message:    "Subnet does not have IPv6 enabled",
+			},
+			contains: "IPv6 参数校验失败",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.ae.FriendlyMessage()
+			if !strings.Contains(got, tc.contains) {
+				t.Fatalf("FriendlyMessage() = %q, want substring %q", got, tc.contains)
+			}
+			if strings.Contains(got, "opc-request-id") {
+				t.Fatalf("FriendlyMessage() should not contain opc-request-id: %q", got)
+			}
+		})
 	}
 }

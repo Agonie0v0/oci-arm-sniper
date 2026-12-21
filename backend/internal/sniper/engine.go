@@ -81,6 +81,124 @@ func (e *AttemptError) Unwrap() error {
 	return e.Err
 }
 
+// KindLabel returns a simple Chinese label for the error kind.
+func (e *AttemptError) KindLabel() string {
+	if e == nil {
+		return "未知错误"
+	}
+	switch e.Kind {
+	case ErrKindCapacity:
+		return "容量不足"
+	case ErrKindRateLimit:
+		return "接口限流"
+	case ErrKindBudget:
+		return "安全预算上限"
+	case ErrKindNetwork:
+		return "网络异常"
+	default:
+		return "配置或权限错误"
+	}
+}
+
+// FriendlyMessage returns a simple, easy-to-understand Chinese message for UI banners, logs, and notifications.
+func (e *AttemptError) FriendlyMessage() string {
+	if e == nil {
+		return ""
+	}
+	msg := strings.TrimSpace(e.Message)
+	if msg == "" && e.Err != nil {
+		msg = strings.TrimSpace(e.Err.Error())
+	}
+	msgLower := strings.ToLower(msg)
+	codeLower := strings.ToLower(strings.TrimSpace(e.Code))
+
+	hasChinese := func(s string) bool {
+		for _, r := range s {
+			if r >= 0x4e00 && r <= 0x9fff {
+				return true
+			}
+		}
+		return false
+	}
+
+	switch e.Kind {
+	case ErrKindCapacity:
+		return "当前可用区暂时缺货（暂无可用实例容量），将继续自动重试"
+	case ErrKindRateLimit:
+		if hasChinese(msg) {
+			return msg
+		}
+		return "触发甲骨文接口限流（请求过于频繁），已自动进入冷静期等待"
+	case ErrKindBudget:
+		if hasChinese(msg) {
+			return msg
+		}
+		return "已达每小时安全请求上限，暂停等待配额恢复"
+	case ErrKindNetwork:
+		if e.StatusCode >= 500 && e.StatusCode < 600 {
+			return fmt.Sprintf("甲骨文服务器暂时繁忙（HTTP %d），稍后自动重试", e.StatusCode)
+		}
+		if e.StatusCode == 408 || strings.Contains(msgLower, "timeout") || strings.Contains(msgLower, "deadline exceeded") {
+			return "连接甲骨文服务器超时，请检查网络，稍后自动重试"
+		}
+		if strings.Contains(msgLower, "eof") || strings.Contains(msgLower, "connection reset") || strings.Contains(msgLower, "connection refused") || strings.Contains(msgLower, "no such host") {
+			return "与甲骨文服务器的网络连接中断，稍后自动重试"
+		}
+		if hasChinese(msg) {
+			return msg
+		}
+		return "网络请求异常，请检查网络连接，稍后自动重试"
+	default:
+		if hasChinese(msg) {
+			return msg
+		}
+		if e.StatusCode == 401 || codeLower == "notauthenticated" {
+			return "甲骨文身份认证失败（401），请检查 User OCID、指纹、私钥或私钥密码"
+		}
+		if e.StatusCode == 403 || codeLower == "notauthorized" {
+			return "无权访问目标资源（403），请检查账号权限或所在区域"
+		}
+		if e.StatusCode == 404 || codeLower == "notfound" || codeLower == "notauthorizedornotfound" {
+			return "找不到目标资源或无权访问（404），请重新拉取并检查区域、子网或系统镜像"
+		}
+		if strings.Contains(codeLower, "limitexceeded") || strings.Contains(msgLower, "limit exceeded") || strings.Contains(msgLower, "service limit") {
+			return "账号资源配额已满，请检查免费额度或清理已有实例和引导卷"
+		}
+		if e.StatusCode == 409 || codeLower == "conflict" {
+			return "资源状态冲突（409），请检查是否已有同名实例或自定义内网 IP 已被占用"
+		}
+		if e.StatusCode == 400 || codeLower == "invalidparameter" {
+			switch {
+			case strings.Contains(msgLower, "ipv6"):
+				return "IPv6 参数校验失败，请确认所选子网已开启 IPv6，或关闭 IPv6 开关"
+			case strings.Contains(msgLower, "ssh"):
+				return "SSH 公钥格式无效，请检查公钥内容"
+			case strings.Contains(msgLower, "subnet"):
+				return "子网配置无效，请重新拉取并选择子网"
+			case strings.Contains(msgLower, "image"):
+				return "系统镜像无效或与所选实例规格不兼容，请重新选择镜像"
+			case strings.Contains(msgLower, "availability") || strings.Contains(msgLower, "domain"):
+				return "可用区 (AD) 配置无效，请重新拉取可用区"
+			case strings.Contains(msgLower, "shape") || strings.Contains(msgLower, "ocpu") || strings.Contains(msgLower, "memory") || strings.Contains(msgLower, "boot"):
+				return "实例规格（OCPU、内存或引导卷）参数无效，请检查配置"
+			case strings.Contains(msgLower, "hostname"):
+				return "主机名标签 (Hostname) 格式无效，请仅使用字母、数字和短横线"
+			case strings.Contains(msgLower, "privateip") || strings.Contains(msgLower, "private ip"):
+				return "自定义内网 IP 无效或不在所选子网网段内"
+			default:
+				return "请求参数校验失败（400），请检查方案配置是否完整正确"
+			}
+		}
+		if errors.Is(e.Err, context.Canceled) || strings.Contains(msgLower, "context canceled") {
+			return "操作已取消"
+		}
+		if e.StatusCode > 0 {
+			return fmt.Sprintf("甲骨文接口返回错误（HTTP %d），请检查账号状态与配置", e.StatusCode)
+		}
+		return "操作失败，请检查配置与网络连接"
+	}
+}
+
 // ConfigProvider reads live application configuration and the currently active preset.
 type ConfigProvider interface {
 	Get() config.AppConfig
@@ -333,8 +451,19 @@ func (e *Engine) stopLocked(logStop bool) config.SniperStatus {
 	return st
 }
 
+// RunningPresetID returns the preset ID currently executing in the engine, or "" when idle.
+func (e *Engine) RunningPresetID() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.running {
+		return ""
+	}
+	return e.status.ActivePresetID
+}
+
 // HotRestartIfRunning stops and immediately restarts the engine with the latest active preset
 // if it is currently running or cooling down from 429.
+// It validates the target preset first so an invalid config never kills the currently running loop.
 func (e *Engine) HotRestartIfRunning() (bool, error) {
 	e.opMu.Lock()
 	defer e.opMu.Unlock()
@@ -347,7 +476,11 @@ func (e *Engine) HotRestartIfRunning() (bool, error) {
 		return false, nil
 	}
 
-	e.logInfo("配置已更新，正在按新参数自动重启抢机任务...")
+	if _, _, err := e.validateConfig(); err != nil {
+		return false, err
+	}
+
+	e.logInfo("收到手动切换/应用配置指令，正在按最新选中方案重启抢机任务...")
 	st := e.stopLocked(false)
 	if st.State == config.StateSucceeded {
 		// Instance succeeded right before restart took effect; do not start another loop.
@@ -355,10 +488,35 @@ func (e *Engine) HotRestartIfRunning() (bool, error) {
 	}
 
 	if _, err := e.startLocked(); err != nil {
-		e.logError("热重启抢机任务失败: %v", err)
+		e.logError("重启抢机任务失败：%v", err)
 		return false, err
 	}
 	return true, nil
+}
+
+// Restart validates the currently selected preset, stops any running task, and starts a new loop with it.
+// If the selected preset fails validation, any currently running task remains untouched.
+func (e *Engine) Restart() (config.SniperStatus, error) {
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
+
+	if _, _, err := e.validateConfig(); err != nil {
+		return e.Status(), err
+	}
+
+	e.mu.Lock()
+	wasRunning := e.running && (e.status.State == config.StateRunning || e.status.State == config.StateCooling429)
+	e.mu.Unlock()
+
+	if wasRunning {
+		e.logInfo("收到手动切换/应用配置指令，正在按当前选中方案重启抢机任务...")
+		st := e.stopLocked(false)
+		if st.State == config.StateSucceeded {
+			return st, nil
+		}
+	}
+
+	return e.startLocked()
 }
 
 // ProbeOnce either wakes a running loop immediately (refusing during 429 cooldown),
@@ -478,7 +636,7 @@ func (e *Engine) ProbeOnce(ctx context.Context) (config.SniperStatus, error) {
 }
 
 func (e *Engine) recordProbeError(ae *AttemptError) config.SniperStatus {
-	errText := ae.Error()
+	errText := ae.FriendlyMessage()
 	e.mu.Lock()
 	e.status.LastError = errText
 	e.status.NextAttemptAt = nil
@@ -501,17 +659,10 @@ func (e *Engine) recordProbeError(ae *AttemptError) config.SniperStatus {
 	e.mu.Unlock()
 
 	switch ae.Kind {
-	case ErrKindCapacity:
-		e.logWarn("单次探测结果: 当前可用区暂无容量 (%s)", errText)
-	case ErrKindRateLimit:
-		e.logWarn("单次探测结果: 触发 OCI 429 限流 (%s)", errText)
-	case ErrKindBudget:
-		e.logWarn("单次探测结果: 已达到全局每小时 OCI API 安全预算上限 (%s)", errText)
-	case ErrKindNetwork:
-		e.logWarn("单次探测结果: 网络请求异常 (%s)", errText)
+	case ErrKindCapacity, ErrKindRateLimit, ErrKindBudget, ErrKindNetwork:
+		e.logWarn("单次探测结果：%s", errText)
 	default:
-		e.logError("单次探测失败（不可恢复错误）: HTTP %d, Code: %s, OpcRequestID: %s, Message: %s",
-			ae.StatusCode, ae.Code, ae.OpcRequestID, ae.Message)
+		e.logError("单次探测失败：%s", errText)
 	}
 
 	e.broadcastStatus(st)
@@ -684,7 +835,7 @@ func (e *Engine) handleAttemptError(
 	networkStreak *int,
 ) (shouldStop bool) {
 	now := e.nowFunc()
-	errText := ae.Error()
+	errText := ae.FriendlyMessage()
 
 	switch ae.Kind {
 	case ErrKindCapacity:
@@ -906,10 +1057,9 @@ func (e *Engine) handleAttemptError(
 		st := cloneStatus(e.status)
 		e.mu.Unlock()
 
-		e.logError("遇到致命错误，立即停止抢机 (HTTP %d, Code: %s, OpcRequestID: %s): %s",
-			ae.StatusCode, ae.Code, ae.OpcRequestID, ae.Message)
+		e.logError("遇到不可恢复错误，已自动停止抢机：%s", errText)
 		e.broadcastStatus(st)
-		e.sendFatalNotification(preset, st, ae, "遇到不可恢复的 OCI 错误，已停止抢机")
+		e.sendFatalNotification(preset, st, ae, "遇到无法自动恢复的问题，已停止抢机")
 		return true
 	}
 }
@@ -1146,23 +1296,14 @@ func (e *Engine) maybeSendHeartbeat(preset config.Preset, startedAt, now time.Ti
 func (e *Engine) sendFatalNotification(preset config.Preset, st config.SniperStatus, ae *AttemptError, body string) {
 	fields := [][2]string{
 		{"方案", preset.Name},
-		{"错误类型", string(ae.Kind)},
+		{"异常类型", ae.KindLabel()},
 		{"尝试次数", fmt.Sprintf("%d", st.Attempts)},
+		{"原因说明", ae.FriendlyMessage()},
 	}
-	if ae.StatusCode > 0 {
-		fields = append(fields, [2]string{"HTTP 状态码", fmt.Sprintf("%d", ae.StatusCode)})
-	}
-	if ae.Code != "" {
-		fields = append(fields, [2]string{"错误码", ae.Code})
-	}
-	if ae.OpcRequestID != "" {
-		fields = append(fields, [2]string{"opc-request-id", ae.OpcRequestID})
-	}
-	fields = append(fields, [2]string{"错误详情", ae.Error()})
 
 	e.sendNotify(NotifyFatalError, NotifyMessage{
 		Event:  NotifyFatalError,
-		Title:  "抢机任务因错误停止",
+		Title:  "抢机任务已自动停止",
 		Body:   body,
 		Fields: fields,
 	})

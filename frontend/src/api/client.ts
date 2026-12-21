@@ -120,7 +120,7 @@ export const api = {
       body: JSON.stringify(preset),
     }),
   updatePreset: (id: string, preset: Preset) =>
-    request<{ preset: Preset; restarted: boolean }>(
+    request<{ preset: Preset; restarted: boolean; affects_running?: boolean }>(
       `/api/presets/${encodeURIComponent(id)}`,
       {
         method: 'PUT',
@@ -177,6 +177,8 @@ export const api = {
     request<PreflightResult>('/api/sniper/preflight', { method: 'POST' }),
   startSniper: () =>
     request<SniperStatus>('/api/sniper/start', { method: 'POST' }),
+  restartSniper: () =>
+    request<SniperStatus>('/api/sniper/restart', { method: 'POST' }),
   stopSniper: () =>
     request<SniperStatus>('/api/sniper/stop', { method: 'POST' }),
   probeSniper: () =>

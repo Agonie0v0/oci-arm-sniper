@@ -51,6 +51,11 @@ import {
 export interface PresetsPageProps {
   config: SanitizedConfig | null;
   createNewSignal?: number;
+  runningPresetId?: string;
+  runningPresetDirty?: boolean;
+  restartingSniper?: boolean;
+  onPresetSavedAffectsRunning?: () => void;
+  onRestartSniper?: () => Promise<void>;
   onRefreshConfig: () => Promise<void>;
   onToast: (kind: ToastKind, title: string, detail?: string) => void;
 }
@@ -142,6 +147,11 @@ function serializePreset(p: Preset): string {
 export function PresetsPage({
   config,
   createNewSignal,
+  runningPresetId = '',
+  runningPresetDirty = false,
+  restartingSniper = false,
+  onPresetSavedAffectsRunning,
+  onRestartSniper,
   onRefreshConfig,
   onToast,
 }: PresetsPageProps) {
@@ -340,17 +350,19 @@ export function PresetsPage({
     if (preset.id === activePresetId) return;
     setBusyId(preset.id);
     try {
-      const res = await api.activatePreset(preset.id);
+      await api.activatePreset(preset.id);
       await onRefreshConfig();
       onToast(
         'success',
-        `已设为激活方案：${preset.name}`,
-        res.restarted ? '运行中的抢机任务已热重启应用新方案' : undefined
+        `已设为默认方案：${preset.name}`,
+        runningPresetId && runningPresetId !== preset.id
+          ? '后台原抢机任务不受影响，如需切换请点顶部「改抢此方案」'
+          : undefined
       );
     } catch (err) {
       onToast(
         'error',
-        '切换激活方案失败',
+        '切换默认方案失败',
         err instanceof Error ? err.message : undefined
       );
     } finally {
@@ -516,11 +528,16 @@ export function PresetsPage({
         setDraft(cloned);
         setNsgInput(cloned.nsg_ids.join(', '));
         await onRefreshConfig();
-        onToast(
-          'success',
-          `方案「${res.preset.name}」已保存`,
-          res.restarted ? '当前正在运行的抢机任务已热重启应用最新配置' : undefined
-        );
+        if (res.affects_running) {
+          onPresetSavedAffectsRunning?.();
+          onToast(
+            'success',
+            `方案「${res.preset.name}」已保存`,
+            '未打断当前任务，如需应用新参数请点「应用新配置并重启」'
+          );
+        } else {
+          onToast('success', `方案「${res.preset.name}」已保存`);
+        }
       }
     } catch (err) {
       onToast(
@@ -644,6 +661,8 @@ export function PresetsPage({
 
   const isEditingActive =
     !isCreatingNew && Boolean(selectedPreset && selectedPreset.id === activePresetId);
+  const isEditingRunning =
+    !isCreatingNew && Boolean(selectedPreset && runningPresetId && selectedPreset.id === runningPresetId);
   const isCurrentBusy = Boolean(selectedPreset && busyId === selectedPreset.id);
 
   const activeAdvancedCount = useMemo(() => {
@@ -681,10 +700,17 @@ export function PresetsPage({
                     : draft.name || selectedPreset?.name || '未命名方案'}
                 </h2>
 
-                {isEditingActive && (
+                {isEditingRunning && (
                   <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/[0.12] px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:border-emerald-400/30 dark:bg-emerald-500/15 dark:text-emerald-300">
-                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400" />
-                    当前激活
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500 dark:bg-emerald-400" />
+                    抢机中
+                  </span>
+                )}
+
+                {isEditingActive && !isEditingRunning && (
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-indigo-400/35 bg-indigo-500/[0.12] px-2.5 py-0.5 text-[11px] font-medium text-indigo-700 dark:border-indigo-400/30 dark:bg-indigo-500/15 dark:text-indigo-300">
+                    <span className="h-1.5 w-1.5 rounded-full bg-indigo-500 dark:bg-indigo-400" />
+                    默认方案
                   </span>
                 )}
 
@@ -740,7 +766,7 @@ export function PresetsPage({
                 ) : (
                   <CheckCircle2 className="h-3.5 w-3.5" />
                 )}
-                设为激活
+                设为默认
               </button>
             )}
 
@@ -808,6 +834,9 @@ export function PresetsPage({
             {presets.map((preset) => {
               const isSelected = !isCreatingNew && selectedId === preset.id;
               const isActive = preset.id === activePresetId;
+              const isPresetRunning = Boolean(
+                runningPresetId && preset.id === runningPresetId
+              );
               return (
                 <button
                   key={preset.id}
@@ -821,9 +850,9 @@ export function PresetsPage({
                 >
                   <span
                     className={`h-2 w-2 shrink-0 rounded-full ${
-                      isActive
-                        ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.65)] dark:bg-emerald-400'
-                        : isSelected
+                      isPresetRunning
+                        ? 'animate-pulse bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.65)] dark:bg-emerald-400'
+                        : isActive || isSelected
                           ? 'bg-indigo-500 dark:bg-indigo-400'
                           : 'bg-slate-300 dark:bg-slate-600'
                     }`}
@@ -2059,6 +2088,27 @@ export function PresetsPage({
         </div>
 
         <div className="flex items-center gap-2.5">
+          {isEditingRunning && runningPresetDirty && !isDirty && onRestartSniper && (
+            <button
+              type="button"
+              onClick={async () => {
+                if (selectedPreset && selectedPreset.id !== activePresetId) {
+                  await api.activatePreset(selectedPreset.id);
+                  await onRefreshConfig();
+                }
+                await onRestartSniper();
+              }}
+              disabled={restartingSniper}
+              className="btn-emerald py-2 text-xs"
+            >
+              {restartingSniper ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              应用新配置并重启
+            </button>
+          )}
           <button
             type="button"
             onClick={handleReset}

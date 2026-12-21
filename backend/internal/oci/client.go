@@ -174,6 +174,118 @@ func NewClient(cfg config.OCIConfig, regionOverride string) (Client, error) {
 	return NewClientWithGuard(cfg, regionOverride, nil)
 }
 
+// FormatFriendlyError converts OCI SDK, network, rate-guard, and config errors into concise Chinese messages.
+func FormatFriendlyError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var rgErr *RateGuardError
+	if errors.As(err, &rgErr) && rgErr != nil {
+		return rgErr.Reason
+	}
+	le := ClassifyLaunchError(err)
+	if le == nil {
+		return err.Error()
+	}
+	return FormatFriendlyDetails(le.Kind, le.StatusCode, le.Code, le.Message, err)
+}
+
+// FormatFriendlyDetails formats classified OCI/network error attributes into plain Chinese.
+func FormatFriendlyDetails(kind LaunchErrorKind, statusCode int, code, message string, rawErr error) string {
+	msg := strings.TrimSpace(message)
+	if msg == "" && rawErr != nil {
+		msg = strings.TrimSpace(rawErr.Error())
+	}
+	msgLower := strings.ToLower(msg)
+	codeLower := strings.ToLower(strings.TrimSpace(code))
+
+	hasChinese := func(s string) bool {
+		for _, r := range s {
+			if r >= 0x4e00 && r <= 0x9fff {
+				return true
+			}
+		}
+		return false
+	}
+
+	switch kind {
+	case ErrKindCapacity:
+		return "当前可用区暂时缺货（暂无可用实例容量），将继续自动重试"
+	case ErrKindRateLimit:
+		if hasChinese(msg) {
+			return msg
+		}
+		return "触发甲骨文接口限流（请求过于频繁），已自动进入冷静期等待"
+	case ErrKindBudget:
+		if hasChinese(msg) {
+			return msg
+		}
+		return "已达每小时安全请求上限，暂停等待配额恢复"
+	case ErrKindNetwork:
+		if statusCode >= 500 && statusCode < 600 {
+			return fmt.Sprintf("甲骨文服务器暂时繁忙（HTTP %d），稍后自动重试", statusCode)
+		}
+		if statusCode == 408 || strings.Contains(msgLower, "timeout") || strings.Contains(msgLower, "deadline exceeded") {
+			return "连接甲骨文服务器超时，请检查网络，稍后自动重试"
+		}
+		if strings.Contains(msgLower, "eof") || strings.Contains(msgLower, "connection reset") || strings.Contains(msgLower, "connection refused") || strings.Contains(msgLower, "no such host") {
+			return "与甲骨文服务器的网络连接中断，稍后自动重试"
+		}
+		if hasChinese(msg) {
+			return msg
+		}
+		return "网络请求异常，请检查网络连接，稍后自动重试"
+	default:
+		if hasChinese(msg) {
+			return msg
+		}
+		if statusCode == 401 || codeLower == "notauthenticated" {
+			return "甲骨文身份认证失败（401），请检查 User OCID、指纹、私钥或私钥密码"
+		}
+		if statusCode == 403 || codeLower == "notauthorized" {
+			return "无权访问目标资源（403），请检查账号权限或所在区域"
+		}
+		if statusCode == 404 || codeLower == "notfound" || codeLower == "notauthorizedornotfound" {
+			return "找不到目标资源或无权访问（404），请重新拉取并检查区域、子网或系统镜像"
+		}
+		if strings.Contains(codeLower, "limitexceeded") || strings.Contains(msgLower, "limit exceeded") || strings.Contains(msgLower, "service limit") {
+			return "账号资源配额已满，请检查免费额度或清理已有实例和引导卷"
+		}
+		if statusCode == 409 || codeLower == "conflict" {
+			return "资源状态冲突（409），请检查是否已有同名实例或自定义内网 IP 已被占用"
+		}
+		if statusCode == 400 || codeLower == "invalidparameter" {
+			switch {
+			case strings.Contains(msgLower, "ipv6"):
+				return "IPv6 参数校验失败，请确认所选子网已开启 IPv6，或关闭 IPv6 开关"
+			case strings.Contains(msgLower, "ssh"):
+				return "SSH 公钥格式无效，请检查公钥内容"
+			case strings.Contains(msgLower, "subnet"):
+				return "子网配置无效，请重新拉取并选择子网"
+			case strings.Contains(msgLower, "image"):
+				return "系统镜像无效或与所选实例规格不兼容，请重新选择镜像"
+			case strings.Contains(msgLower, "availability") || strings.Contains(msgLower, "domain"):
+				return "可用区 (AD) 配置无效，请重新拉取可用区"
+			case strings.Contains(msgLower, "shape") || strings.Contains(msgLower, "ocpu") || strings.Contains(msgLower, "memory") || strings.Contains(msgLower, "boot"):
+				return "实例规格（OCPU、内存或引导卷）参数无效，请检查配置"
+			case strings.Contains(msgLower, "hostname"):
+				return "主机名标签 (Hostname) 格式无效，请仅使用字母、数字和短横线"
+			case strings.Contains(msgLower, "privateip") || strings.Contains(msgLower, "private ip"):
+				return "自定义内网 IP 无效或不在所选子网网段内"
+			default:
+				return "请求参数校验失败（400），请检查方案配置是否完整正确"
+			}
+		}
+		if errors.Is(rawErr, context.Canceled) || strings.Contains(msgLower, "context canceled") {
+			return "操作已取消"
+		}
+		if statusCode > 0 {
+			return fmt.Sprintf("甲骨文接口返回错误（HTTP %d），请检查账号状态与配置", statusCode)
+		}
+		return "操作失败，请检查配置与网络连接"
+	}
+}
+
 // NewClientWithGuard constructs a live OCI Client protected by an optional global RateGuard.
 func NewClientWithGuard(cfg config.OCIConfig, regionOverride string, guard *RateGuard) (Client, error) {
 	region := strings.TrimSpace(regionOverride)
@@ -181,24 +293,24 @@ func NewClientWithGuard(cfg config.OCIConfig, regionOverride string, guard *Rate
 		region = strings.TrimSpace(cfg.Region)
 	}
 	if strings.TrimSpace(cfg.TenancyOCID) == "" {
-		return nil, fmt.Errorf("oci tenancy_ocid is required")
+		return nil, fmt.Errorf("请先填写租户 Tenancy OCID")
 	}
 	if strings.TrimSpace(cfg.UserOCID) == "" {
-		return nil, fmt.Errorf("oci user_ocid is required")
+		return nil, fmt.Errorf("请先填写用户 User OCID")
 	}
 	if strings.TrimSpace(cfg.Fingerprint) == "" {
-		return nil, fmt.Errorf("oci fingerprint is required")
+		return nil, fmt.Errorf("请先填写 API 密钥指纹 (Fingerprint)")
 	}
 	if region == "" {
-		return nil, fmt.Errorf("oci region is required")
+		return nil, fmt.Errorf("请先选择目标区域 (Region)")
 	}
 	if strings.TrimSpace(cfg.KeyFilePath) == "" {
-		return nil, fmt.Errorf("oci key_file_path is required")
+		return nil, fmt.Errorf("请先上传 OCI API 私钥文件")
 	}
 
 	keyBytes, err := os.ReadFile(cfg.KeyFilePath)
 	if err != nil {
-		return nil, fmt.Errorf("read OCI private key %q: %w", cfg.KeyFilePath, err)
+		return nil, fmt.Errorf("读取 OCI 私钥文件失败，请重新上传私钥")
 	}
 	keyPEM := string(keyBytes)
 
@@ -793,9 +905,9 @@ func (c *ociClient) Preflight(ctx context.Context, preset config.Preset) (*Prefl
 	effectiveRegion, computeClient, networkClient, identityClient, clientErr := c.clientsForRegion(preset.EffectiveRegion(c.region))
 	if clientErr != nil {
 		checks = append(checks, PreflightCheck{
-			Name:    "OCI Credentials & Tenancy",
+			Name:    "OCI 凭据与租户",
 			Passed:  false,
-			Message: clientErr.Error(),
+			Message: FormatFriendlyError(clientErr),
 		})
 		return &PreflightResult{Passed: false, Checks: checks}, nil
 	}
@@ -813,15 +925,15 @@ func (c *ociClient) Preflight(ctx context.Context, preset config.Preset) (*Prefl
 	}
 	if err != nil {
 		checks = append(checks, PreflightCheck{
-			Name:    "OCI Credentials & Tenancy",
+			Name:    "OCI 凭据与租户",
 			Passed:  false,
-			Message: fmt.Sprintf("Failed to authenticate with OCI: %v", err),
+			Message: FormatFriendlyError(err),
 		})
 	} else {
 		checks = append(checks, PreflightCheck{
-			Name:    "OCI Credentials & Tenancy",
+			Name:    "OCI 凭据与租户",
 			Passed:  true,
-			Message: fmt.Sprintf("Authenticated to tenancy %q in region %s", derefString(tenancyResp.Name), effectiveRegion),
+			Message: fmt.Sprintf("认证通过，租户「%s」（区域：%s）", derefString(tenancyResp.Name), effectiveRegion),
 		})
 	}
 
@@ -829,15 +941,15 @@ func (c *ociClient) Preflight(ctx context.Context, preset config.Preset) (*Prefl
 	ads, err := c.listAvailabilityDomains(ctx, identityClient, effectiveCompartment, CategoryPreflight)
 	if err != nil {
 		checks = append(checks, PreflightCheck{
-			Name:    "Region & Availability Domains",
+			Name:    "区域与可用区",
 			Passed:  false,
-			Message: fmt.Sprintf("Failed to list availability domains in %s: %v", effectiveRegion, err),
+			Message: fmt.Sprintf("获取区域 %s 的可用区失败：%s", effectiveRegion, FormatFriendlyError(err)),
 		})
 	} else if len(preset.AvailabilityDomains) == 0 {
 		checks = append(checks, PreflightCheck{
-			Name:    "Region & Availability Domains",
+			Name:    "区域与可用区",
 			Passed:  false,
-			Message: fmt.Sprintf("No availability domains configured (available in %s: %s)", effectiveRegion, strings.Join(ads, ", ")),
+			Message: fmt.Sprintf("尚未选择可用区（区域 %s 可选：%s）", effectiveRegion, strings.Join(ads, ", ")),
 		})
 	} else {
 		validADs := make(map[string]struct{}, len(ads))
@@ -852,15 +964,15 @@ func (c *ociClient) Preflight(ctx context.Context, preset config.Preset) (*Prefl
 		}
 		if len(invalid) > 0 {
 			checks = append(checks, PreflightCheck{
-				Name:    "Region & Availability Domains",
+				Name:    "区域与可用区",
 				Passed:  false,
-				Message: fmt.Sprintf("Invalid availability domain(s) for region %s: %s", effectiveRegion, strings.Join(invalid, ", ")),
+				Message: fmt.Sprintf("以下可用区不属于区域 %s：%s", effectiveRegion, strings.Join(invalid, ", ")),
 			})
 		} else {
 			checks = append(checks, PreflightCheck{
-				Name:    "Region & Availability Domains",
+				Name:    "区域与可用区",
 				Passed:  true,
-				Message: fmt.Sprintf("Verified %d availability domain(s) in region %s", len(preset.AvailabilityDomains), effectiveRegion),
+				Message: fmt.Sprintf("区域 %s 下已校验 %d 个可用区", effectiveRegion, len(preset.AvailabilityDomains)),
 			})
 		}
 	}
@@ -868,9 +980,9 @@ func (c *ociClient) Preflight(ctx context.Context, preset config.Preset) (*Prefl
 	// 3. Subnet exists
 	if strings.TrimSpace(preset.SubnetID) == "" {
 		checks = append(checks, PreflightCheck{
-			Name:    "Subnet",
+			Name:    "子网配置",
 			Passed:  false,
-			Message: "subnet_id is empty",
+			Message: "尚未选择子网，请在预选配置中拉取并选择子网",
 		})
 	} else {
 		var subnetResp core.GetSubnetResponse
@@ -885,27 +997,27 @@ func (c *ociClient) Preflight(ctx context.Context, preset config.Preset) (*Prefl
 		}
 		if err != nil {
 			checks = append(checks, PreflightCheck{
-				Name:    "Subnet",
+				Name:    "子网配置",
 				Passed:  false,
-				Message: fmt.Sprintf("Subnet lookup failed: %v", err),
+				Message: fmt.Sprintf("查询子网失败：%s", FormatFriendlyError(err)),
 			})
 		} else if preset.AssignPublicIP && derefBool(subnetResp.ProhibitPublicIpOnVnic) {
 			checks = append(checks, PreflightCheck{
-				Name:    "Subnet",
+				Name:    "子网配置",
 				Passed:  false,
-				Message: fmt.Sprintf("Subnet %q prohibits public IPs, but assign_public_ip is enabled", derefString(subnetResp.DisplayName)),
+				Message: fmt.Sprintf("子网「%s」为私有子网（禁止公网 IPv4），但方案已开启自动分配公网 IPv4", derefString(subnetResp.DisplayName)),
 			})
 		} else if preset.AssignIPv6IP && derefString(subnetResp.Ipv6CidrBlock) == "" && len(subnetResp.Ipv6CidrBlocks) == 0 {
 			checks = append(checks, PreflightCheck{
-				Name:    "Subnet",
+				Name:    "子网配置",
 				Passed:  false,
-				Message: "已开启自动分配 IPv6，但所选子网未配置 IPv6 CIDR 前缀，请先在甲骨文后台为 VCN/子网开启 IPv6 或关闭此开关",
+				Message: "已开启自动分配 IPv6，但所选子网未配置 IPv6 CIDR 前缀，请先在甲骨文后台开启 IPv6 或关闭此开关",
 			})
 		} else {
 			checks = append(checks, PreflightCheck{
-				Name:    "Subnet",
+				Name:    "子网配置",
 				Passed:  true,
-				Message: fmt.Sprintf("Subnet %q (%s) is accessible", derefString(subnetResp.DisplayName), derefString(subnetResp.CidrBlock)),
+				Message: fmt.Sprintf("子网「%s」（%s）可用", derefString(subnetResp.DisplayName), derefString(subnetResp.CidrBlock)),
 			})
 		}
 	}
@@ -913,9 +1025,9 @@ func (c *ociClient) Preflight(ctx context.Context, preset config.Preset) (*Prefl
 	// 4. Image exists
 	if strings.TrimSpace(preset.ImageID) == "" {
 		checks = append(checks, PreflightCheck{
-			Name:    "Image",
+			Name:    "系统镜像",
 			Passed:  false,
-			Message: "image_id is empty",
+			Message: "尚未选择系统镜像，请在预选配置中拉取并选择镜像",
 		})
 	} else {
 		var imageResp core.GetImageResponse
@@ -930,15 +1042,15 @@ func (c *ociClient) Preflight(ctx context.Context, preset config.Preset) (*Prefl
 		}
 		if err != nil {
 			checks = append(checks, PreflightCheck{
-				Name:    "Image",
+				Name:    "系统镜像",
 				Passed:  false,
-				Message: fmt.Sprintf("Image lookup failed: %v", err),
+				Message: fmt.Sprintf("查询系统镜像失败：%s", FormatFriendlyError(err)),
 			})
 		} else {
 			checks = append(checks, PreflightCheck{
-				Name:    "Image",
+				Name:    "系统镜像",
 				Passed:  true,
-				Message: fmt.Sprintf("Image %q (%s %s) is available", derefString(imageResp.DisplayName), derefString(imageResp.OperatingSystem), derefString(imageResp.OperatingSystemVersion)),
+				Message: fmt.Sprintf("镜像「%s」（%s %s）可用", derefString(imageResp.DisplayName), derefString(imageResp.OperatingSystem), derefString(imageResp.OperatingSystemVersion)),
 			})
 		}
 	}
@@ -946,50 +1058,50 @@ func (c *ociClient) Preflight(ctx context.Context, preset config.Preset) (*Prefl
 	// 5. SSH public key syntax (if set)
 	if err := validateSSHAuthorizedKeys(preset.SSHPublicKey); err != nil {
 		checks = append(checks, PreflightCheck{
-			Name:    "SSH Public Key",
+			Name:    "SSH 公钥",
 			Passed:  false,
 			Message: err.Error(),
 		})
 	} else if strings.TrimSpace(preset.SSHPublicKey) == "" {
 		checks = append(checks, PreflightCheck{
-			Name:    "SSH Public Key",
+			Name:    "SSH 公钥",
 			Passed:  true,
-			Message: "No SSH public key configured (optional)",
+			Message: "未配置 SSH 公钥（可选项）",
 		})
 	} else {
 		checks = append(checks, PreflightCheck{
-			Name:    "SSH Public Key",
+			Name:    "SSH 公钥",
 			Passed:  true,
-			Message: "SSH public key syntax is valid",
+			Message: "SSH 公钥格式校验通过",
 		})
 	}
 
 	// 6. Existing alive instance with preset.DisplayName
 	if strings.TrimSpace(preset.DisplayName) == "" {
 		checks = append(checks, PreflightCheck{
-			Name:    "Existing Instance",
+			Name:    "同名实例检查",
 			Passed:  false,
-			Message: "display_name is empty",
+			Message: "尚未填写实例名称",
 		})
 	} else {
 		alive, err := c.listAliveInstances(ctx, computeClient, networkClient, effectiveCompartment, preset.DisplayName, false, CategoryPreflight)
 		if err != nil {
 			checks = append(checks, PreflightCheck{
-				Name:    "Existing Instance",
+				Name:    "同名实例检查",
 				Passed:  false,
-				Message: fmt.Sprintf("Failed to check existing instances: %v", err),
+				Message: fmt.Sprintf("检查已有实例失败：%s", FormatFriendlyError(err)),
 			})
 		} else if len(alive) > 0 {
 			checks = append(checks, PreflightCheck{
-				Name:    "Existing Instance",
+				Name:    "同名实例检查",
 				Passed:  false,
-				Message: fmt.Sprintf("Alive instance %q (%s) already exists in state %s", alive[0].DisplayName, alive[0].ID, alive[0].LifecycleState),
+				Message: fmt.Sprintf("当前区域已存在同名实例「%s」（状态：%s）", alive[0].DisplayName, alive[0].LifecycleState),
 			})
 		} else {
 			checks = append(checks, PreflightCheck{
-				Name:    "Existing Instance",
+				Name:    "同名实例检查",
 				Passed:  true,
-				Message: fmt.Sprintf("No existing alive instance named %q", preset.DisplayName),
+				Message: fmt.Sprintf("当前区域尚无名为「%s」的存活实例", preset.DisplayName),
 			})
 		}
 	}
@@ -1019,7 +1131,7 @@ func validateSSHAuthorizedKeys(raw string) error {
 			continue
 		}
 		if _, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line)); err != nil {
-			return fmt.Errorf("invalid SSH public key on line %d: %w", i+1, err)
+			return fmt.Errorf("第 %d 行 SSH 公钥格式无效，请检查是否完整复制", i+1)
 		}
 	}
 	return nil

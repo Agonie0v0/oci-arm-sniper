@@ -122,6 +122,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/sniper/status", protect(s.handleSniperStatus))
 	s.mux.Handle("POST /api/sniper/preflight", protect(s.handleSniperPreflight))
 	s.mux.Handle("POST /api/sniper/start", protect(s.handleSniperStart))
+	s.mux.Handle("POST /api/sniper/restart", protect(s.handleSniperRestart))
 	s.mux.Handle("POST /api/sniper/stop", protect(s.handleSniperStop))
 	s.mux.Handle("POST /api/sniper/probe", protect(s.handleSniperProbe))
 
@@ -397,25 +398,23 @@ func (s *Server) handleUpdatePreset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	restarted := false
-	if s.store.Get().ActivePresetID == id {
-		var restartErr error
-		restarted, restartErr = s.engine.HotRestartIfRunning()
-		if restartErr != nil {
-			s.logs.Warn("保存配置成功，但热重启抢机任务失败: %v", restartErr)
-		}
+	affectsRunning := s.engine.RunningPresetID() == id
+	if affectsRunning {
+		s.logs.Info("已保存预选方案：%s（未打断当前正在运行的任务，如需生效请手动重启）", updated.Name)
+	} else {
+		s.logs.Info("已保存预选方案：%s", updated.Name)
 	}
-	s.logs.Info("已更新预选方案: %s (热重启=%v)", updated.Name, restarted)
 	writeOK(w, http.StatusOK, map[string]any{
-		"preset":    updated,
-		"restarted": restarted,
+		"preset":          updated,
+		"restarted":       false,
+		"affects_running": affectsRunning,
 	})
 }
 
 func (s *Server) handleDeletePreset(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if s.engine.IsRunning() && s.store.Get().ActivePresetID == id {
-		writeErr(w, http.StatusBadRequest, "当前方案正在运行抢机，请先停止后再删除")
+	if s.engine.RunningPresetID() == id {
+		writeErr(w, http.StatusBadRequest, "该方案正在后台运行抢机，请先停止任务后再删除")
 		return
 	}
 	activeID, err := s.store.DeletePreset(id)
@@ -435,15 +434,18 @@ func (s *Server) handleActivatePreset(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	restarted, err := s.engine.HotRestartIfRunning()
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, fmt.Sprintf("已切换激活方案，但热重启失败: %v", err))
-		return
+	presetName := id
+	if p, ok := s.store.GetPreset(id); ok && p.Name != "" {
+		presetName = p.Name
 	}
-	s.logs.Info("已切换激活方案为: %s (热重启=%v)", id, restarted)
+	if runningID := s.engine.RunningPresetID(); runningID != "" && runningID != id {
+		s.logs.Info("已选中方案「%s」（后台原抢机任务继续运行，未被打断）", presetName)
+	} else {
+		s.logs.Info("已选中方案「%s」", presetName)
+	}
 	writeOK(w, http.StatusOK, map[string]any{
 		"active_preset_id": id,
-		"restarted":        restarted,
+		"restarted":        false,
 	})
 }
 
@@ -455,7 +457,7 @@ func writeOCIActionErr(w http.ResponseWriter, prefix string, err error) {
 		writeErr(w, http.StatusTooManyRequests, rgErr.Error())
 		return
 	}
-	writeErr(w, http.StatusBadGateway, fmt.Sprintf("%s: %v", prefix, err))
+	writeErr(w, http.StatusBadGateway, fmt.Sprintf("%s：%s", prefix, oci.FormatFriendlyError(err)))
 }
 
 func (s *Server) handleOCITest(w http.ResponseWriter, r *http.Request) {
@@ -679,6 +681,15 @@ func (s *Server) handleSniperStart(w http.ResponseWriter, _ *http.Request) {
 			code = http.StatusConflict
 		}
 		writeErr(w, code, err.Error())
+		return
+	}
+	writeOK(w, http.StatusOK, status)
+}
+
+func (s *Server) handleSniperRestart(w http.ResponseWriter, _ *http.Request) {
+	status, err := s.engine.Restart()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeOK(w, http.StatusOK, status)

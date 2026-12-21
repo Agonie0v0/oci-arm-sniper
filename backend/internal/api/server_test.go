@@ -328,3 +328,115 @@ func TestAPIOciDiscoverAndNotifyTestAndSSE(t *testing.T) {
 		t.Fatalf("SSE initial status missing: %d %s", sseRec.Code, sseRec.Body.String())
 	}
 }
+
+func TestAPISwitchAndSavePresetDoNotInterruptRunningTask(t *testing.T) {
+	fake := &fakeOCIClient{
+		launchErr: &oci.LaunchError{
+			Kind:       oci.ErrKindCapacity,
+			StatusCode: 500,
+			Code:       "InternalError",
+			Message:    "Out of host capacity.",
+		},
+	}
+	srv, store := newTestServer(t, fake)
+
+	// Setup auth
+	rec := doReq(t, srv, http.MethodPost, "/api/auth/setup", map[string]string{"password": "password123"}, nil)
+	var cookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == auth.SessionCookieName {
+			cookie = c
+		}
+	}
+
+	// Prepare valid OCI credentials + private key so engine.Start() succeeds.
+	keyPath := filepath.Join(store.DataDir(), "keys", "oci_api_key.pem")
+	if err := os.WriteFile(keyPath, []byte("dummy-key"), 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	if err := store.UpdateOCI(config.OCIConfig{
+		UserOCID:    "ocid1.user.oc1..u",
+		TenancyOCID: "ocid1.tenancy.oc1..t",
+		Fingerprint: "aa:bb:cc",
+		Region:      "ap-tokyo-1",
+	}); err != nil {
+		t.Fatalf("UpdateOCI: %v", err)
+	}
+
+	// Complete starter preset arm-2c12g so it can start.
+	p1, ok := store.GetPreset("arm-2c12g")
+	if !ok {
+		t.Fatal("missing arm-2c12g")
+	}
+	p1.AvailabilityDomains = []string{"AD-1"}
+	p1.SubnetID = "ocid1.subnet.oc1..s1"
+	p1.ImageID = "ocid1.image.oc1..i1"
+	p1.Retry.MinIntervalSec = 60
+	p1.Retry.MaxIntervalSec = 120
+	if _, err := store.UpdatePreset(p1.ID, p1); err != nil {
+		t.Fatalf("UpdatePreset p1: %v", err)
+	}
+
+	// Start sniping on arm-2c12g.
+	rec = doReq(t, srv, http.MethodPost, "/api/sniper/start", nil, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("start sniper = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	t.Cleanup(func() { srv.engine.Stop() })
+
+	// 1. Switching selected preset to incomplete arm-4c24g MUST NOT interrupt arm-2c12g!
+	rec = doReq(t, srv, http.MethodPost, "/api/presets/arm-4c24g/activate", nil, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("activate arm-4c24g = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"restarted":false`) {
+		t.Fatalf("expected restarted=false, got: %s", rec.Body.String())
+	}
+	if got := srv.engine.RunningPresetID(); got != "arm-2c12g" {
+		t.Fatalf("expected running preset to stay arm-2c12g, got %q", got)
+	}
+
+	// 2. Deleting the running preset arm-2c12g is still blocked even though arm-4c24g is selected.
+	rec = doReq(t, srv, http.MethodDelete, "/api/presets/arm-2c12g", nil, cookie)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("delete running preset = %d, want 400", rec.Code)
+	}
+
+	// 3. Updating arm-2c12g saves without restarting and returns affects_running=true.
+	p1.DisplayName = "ARM-Updated"
+	rec = doReq(t, srv, http.MethodPut, "/api/presets/arm-2c12g", p1, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update arm-2c12g = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"affects_running":true`) || !strings.Contains(rec.Body.String(), `"restarted":false`) {
+		t.Fatalf("expected affects_running=true & restarted=false, got: %s", rec.Body.String())
+	}
+	if got := srv.engine.RunningPresetID(); got != "arm-2c12g" {
+		t.Fatalf("expected running preset to stay arm-2c12g after save, got %q", got)
+	}
+
+	// 4. Explicit /api/sniper/restart while incomplete arm-4c24g is selected fails validation WITHOUT killing arm-2c12g!
+	rec = doReq(t, srv, http.MethodPost, "/api/sniper/restart", nil, cookie)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("restart with incomplete preset = %d, want 400", rec.Code)
+	}
+	if got := srv.engine.RunningPresetID(); got != "arm-2c12g" {
+		t.Fatalf("invalid restart should keep arm-2c12g running, got %q", got)
+	}
+
+	// 5. Complete arm-4c24g and explicitly restart -> now switches cleanly to arm-4c24g!
+	p2, _ := store.GetPreset("arm-4c24g")
+	p2.AvailabilityDomains = []string{"AD-1"}
+	p2.SubnetID = "ocid1.subnet.oc1..s2"
+	p2.ImageID = "ocid1.image.oc1..i2"
+	if _, err := store.UpdatePreset(p2.ID, p2); err != nil {
+		t.Fatalf("UpdatePreset p2: %v", err)
+	}
+	rec = doReq(t, srv, http.MethodPost, "/api/sniper/restart", nil, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("explicit restart = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if got := srv.engine.RunningPresetID(); got != "arm-4c24g" {
+		t.Fatalf("expected running preset arm-4c24g after explicit restart, got %q", got)
+	}
+}
