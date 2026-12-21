@@ -39,8 +39,8 @@ func (f *fakeOCIClient) LaunchInstance(_ context.Context, _ config.Preset, _ str
 	return f.launchRes, nil
 }
 
-func (f *fakeOCIClient) WaitForInstanceIP(_ context.Context, _ string, _ time.Duration) (string, string, string, error) {
-	return "RUNNING", "203.0.113.10", "10.0.0.5", nil
+func (f *fakeOCIClient) WaitForInstanceIP(_ context.Context, _ string, _ time.Duration) (string, string, string, string, error) {
+	return "RUNNING", "203.0.113.10", "10.0.0.5", "", nil
 }
 
 func (f *fakeOCIClient) Preflight(_ context.Context, _ config.Preset) (*oci.PreflightResult, error) {

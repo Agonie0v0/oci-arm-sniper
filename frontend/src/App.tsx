@@ -85,6 +85,17 @@ function normalizeConfig(cfg: SanitizedConfig): SanitizedConfig {
       availability_domains: Array.isArray(p.availability_domains)
         ? p.availability_domains
         : [],
+      nsg_ids: Array.isArray(p.nsg_ids) ? p.nsg_ids : [],
+      boot_volume_vpus_per_gb: p.boot_volume_vpus_per_gb || 10,
+      assign_ipv6_ip: Boolean(p.assign_ipv6_ip),
+      assign_private_dns_record: p.assign_private_dns_record ?? true,
+      private_ip: p.private_ip ?? '',
+      hostname_label: p.hostname_label ?? '',
+      is_pv_encryption_in_transit_enabled: Boolean(
+        p.is_pv_encryption_in_transit_enabled
+      ),
+      disable_legacy_imds: Boolean(p.disable_legacy_imds),
+      cloud_init_script: p.cloud_init_script ?? '',
     })),
   };
 }
@@ -732,6 +743,7 @@ export default function App() {
   const telegramEnabled = Boolean(config?.notify.telegram.enabled);
   const wecomEnabled = Boolean(config?.notify.wecom.enabled);
   const assignPublicIp = Boolean(activePreset?.assign_public_ip);
+  const assignIpv6Ip = Boolean(activePreset?.assign_ipv6_ip);
 
   const pipelineHeadline =
     status.state === 'succeeded' || status.result
@@ -1175,23 +1187,35 @@ export default function App() {
                   <div className="flex items-center justify-center gap-1.5 rounded-full border border-white/80 bg-white/75 px-2.5 py-1.5 text-[11px] shadow-[inset_0_1px_0_rgba(255,255,255,0.9)] dark:border-white/[0.08] dark:bg-white/[0.05] dark:shadow-none">
                     <Globe
                       className={`h-3 w-3 shrink-0 ${
-                        assignPublicIp
+                        assignPublicIp || assignIpv6Ip
                           ? 'text-indigo-600 dark:text-indigo-400'
                           : 'text-slate-400 dark:text-slate-500'
                       }`}
                     />
-                    <span className="text-slate-500 dark:text-slate-400">
-                      公网 IP
-                    </span>
-                    <span
-                      className={`font-semibold ${
-                        assignPublicIp
-                          ? 'text-slate-800 dark:text-slate-100'
-                          : 'text-slate-500 dark:text-slate-400'
-                      }`}
-                    >
-                      {assignPublicIp ? '自动分配' : '仅内网'}
-                    </span>
+                    {assignIpv6Ip && assignPublicIp ? (
+                      <span className="font-semibold text-slate-800 dark:text-slate-100">
+                        公网 IPv4 + IPv6
+                      </span>
+                    ) : assignIpv6Ip ? (
+                      <span className="font-semibold text-slate-800 dark:text-slate-100">
+                        仅 IPv6
+                      </span>
+                    ) : (
+                      <>
+                        <span className="text-slate-500 dark:text-slate-400">
+                          公网 IP
+                        </span>
+                        <span
+                          className={`font-semibold ${
+                            assignPublicIp
+                              ? 'text-slate-800 dark:text-slate-100'
+                              : 'text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          {assignPublicIp ? '自动分配' : '仅内网'}
+                        </span>
+                      </>
+                    )}
                   </div>
                 </div>
               </div>

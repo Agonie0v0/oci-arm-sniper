@@ -504,7 +504,9 @@ export function NotifyPage({
             </div>
 
             <div>
-              <label className="label-base">代理地址 Proxy URL（可选）</label>
+              <label className="label-base">
+                代理地址 Proxy URL（仅用于 Telegram，绝不代理 OCI）
+              </label>
               <input
                 type="text"
                 value={tgProxyUrl}

@@ -30,9 +30,18 @@ export interface Preset {
   ocpus: number;
   memory_in_gbs: number;
   boot_volume_size_in_gbs: number;
+  boot_volume_vpus_per_gb: number;
   subnet_id: string;
   image_id: string;
   assign_public_ip: boolean;
+  assign_ipv6_ip: boolean;
+  assign_private_dns_record: boolean;
+  private_ip: string;
+  hostname_label: string;
+  nsg_ids: string[];
+  is_pv_encryption_in_transit_enabled: boolean;
+  disable_legacy_imds: boolean;
+  cloud_init_script: string;
   ssh_public_key: string;
   retry: RetryConfig;
 }
@@ -160,6 +169,8 @@ export interface SubnetItem {
   cidr_block: string;
   vcn_id: string;
   prohibit_public_ip: boolean;
+  ipv6_cidr_block?: string;
+  supports_ipv6?: boolean;
 }
 
 export interface ImageItem {
@@ -178,6 +189,7 @@ export interface InstanceSummary {
   availability_domain: string;
   public_ip: string;
   private_ip: string;
+  ipv6_address?: string;
 }
 
 export interface OciTestResult {
@@ -228,6 +240,7 @@ export interface SniperResult {
   memory_in_gbs: number;
   public_ip: string;
   private_ip: string;
+  ipv6_address?: string;
 }
 
 export interface SniperStatus {

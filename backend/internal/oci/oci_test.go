@@ -6,11 +6,13 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -380,6 +382,131 @@ func TestBuildLaunchInstanceRequest_FlexAndFixedShapes(t *testing.T) {
 	}
 }
 
+func TestBuildLaunchInstanceRequest_FullOptions(t *testing.T) {
+	cloudInit := "#!/bin/bash\nset -euo pipefail\necho 'hello oci'\n"
+	preset := config.Preset{
+		DisplayName:                    "arm-full-opts",
+		Shape:                          "VM.Standard.A1.Flex",
+		OCPUs:                          4,
+		MemoryInGBs:                    24,
+		BootVolumeSizeInGBs:            100,
+		BootVolumeVpusPerGB:            20,
+		SubnetID:                       "ocid1.subnet.oc1..full",
+		ImageID:                        "ocid1.image.oc1..full",
+		AssignPublicIP:                 true,
+		AssignIPv6IP:                   true,
+		PrivateIP:                      " 10.0.0.42 ",
+		HostnameLabel:                  " arm-node-01 ",
+		NsgIDs:                         []string{" ocid1.networksecuritygroup.oc1..a ", "  ", "", "ocid1.networksecuritygroup.oc1..b"},
+		IsPvEncryptionInTransitEnabled: true,
+		DisableLegacyIMDS:              true,
+		SSHPublicKey:                   "  ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey user@host  ",
+		CloudInitScript:                cloudInit,
+	}
+
+	req := buildLaunchInstanceRequest("ocid1.compartment.oc1..test", preset, "Uocm:AP-TOKYO-1-AD-1")
+
+	// VNIC options
+	vnic := req.CreateVnicDetails
+	if vnic == nil {
+		t.Fatal("expected non-nil CreateVnicDetails")
+	}
+	if vnic.AssignIpv6Ip == nil || !*vnic.AssignIpv6Ip {
+		t.Errorf("expected AssignIpv6Ip=true, got %v", vnic.AssignIpv6Ip)
+	}
+	if vnic.PrivateIp == nil || *vnic.PrivateIp != "10.0.0.42" {
+		t.Errorf("expected trimmed PrivateIp=10.0.0.42, got %v", vnic.PrivateIp)
+	}
+	if vnic.HostnameLabel == nil || *vnic.HostnameLabel != "arm-node-01" {
+		t.Errorf("expected trimmed HostnameLabel=arm-node-01, got %v", vnic.HostnameLabel)
+	}
+	if vnic.AssignPrivateDnsRecord == nil || !*vnic.AssignPrivateDnsRecord {
+		t.Errorf("expected AssignPrivateDnsRecord=true when HostnameLabel is set, got %v", vnic.AssignPrivateDnsRecord)
+	}
+	wantNSGs := []string{"ocid1.networksecuritygroup.oc1..a", "ocid1.networksecuritygroup.oc1..b"}
+	if len(vnic.NsgIds) != len(wantNSGs) || vnic.NsgIds[0] != wantNSGs[0] || vnic.NsgIds[1] != wantNSGs[1] {
+		t.Errorf("NsgIds = %#v, want %#v", vnic.NsgIds, wantNSGs)
+	}
+
+	// Boot volume VPU/GB
+	src, ok := req.SourceDetails.(core.InstanceSourceViaImageDetails)
+	if !ok {
+		t.Fatalf("expected InstanceSourceViaImageDetails, got %T", req.SourceDetails)
+	}
+	if src.BootVolumeSizeInGBs == nil || *src.BootVolumeSizeInGBs != 100 {
+		t.Errorf("BootVolumeSizeInGBs = %v, want 100", src.BootVolumeSizeInGBs)
+	}
+	if src.BootVolumeVpusPerGB == nil || *src.BootVolumeVpusPerGB != 20 {
+		t.Errorf("BootVolumeVpusPerGB = %v, want 20", src.BootVolumeVpusPerGB)
+	}
+
+	// Security & IMDS options
+	if req.IsPvEncryptionInTransitEnabled == nil || !*req.IsPvEncryptionInTransitEnabled {
+		t.Errorf("expected IsPvEncryptionInTransitEnabled=true, got %v", req.IsPvEncryptionInTransitEnabled)
+	}
+	if req.InstanceOptions == nil || req.InstanceOptions.AreLegacyImdsEndpointsDisabled == nil || !*req.InstanceOptions.AreLegacyImdsEndpointsDisabled {
+		t.Errorf("expected InstanceOptions.AreLegacyImdsEndpointsDisabled=true, got %+v", req.InstanceOptions)
+	}
+
+	// Metadata (SSH + Cloud-Init Base64 user_data)
+	if req.Metadata["ssh_authorized_keys"] != "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey user@host" {
+		t.Errorf("unexpected ssh_authorized_keys: %q", req.Metadata["ssh_authorized_keys"])
+	}
+	rawUserData, ok := req.Metadata["user_data"]
+	if !ok || rawUserData == "" {
+		t.Fatalf("expected non-empty user_data in Metadata, got %#v", req.Metadata)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(rawUserData)
+	if err != nil {
+		t.Fatalf("user_data is not valid base64: %v", err)
+	}
+	if string(decoded) != cloudInit {
+		t.Errorf("decoded user_data = %q, want %q", string(decoded), cloudInit)
+	}
+
+	// Verify optional fields stay nil/omitted when unset or below threshold (e.g. VPU < 10)
+	minimalReq := buildLaunchInstanceRequest("ocid1.compartment.oc1..test", config.Preset{
+		DisplayName:         "minimal",
+		Shape:               "VM.Standard.A1.Flex",
+		OCPUs:               1,
+		MemoryInGBs:         6,
+		BootVolumeVpusPerGB: 5,
+		SubnetID:            "ocid1.subnet.oc1..min",
+		ImageID:             "ocid1.image.oc1..min",
+		NsgIDs:              []string{"", "   "},
+		CloudInitScript:     "   \n\t  ",
+	}, "Uocm:AP-TOKYO-1-AD-1")
+
+	minSrc := minimalReq.SourceDetails.(core.InstanceSourceViaImageDetails)
+	if minSrc.BootVolumeVpusPerGB != nil {
+		t.Errorf("expected nil BootVolumeVpusPerGB for value < 10, got %d", *minSrc.BootVolumeVpusPerGB)
+	}
+	if minimalReq.CreateVnicDetails.AssignIpv6Ip != nil {
+		t.Errorf("expected nil AssignIpv6Ip when disabled")
+	}
+	if minimalReq.CreateVnicDetails.PrivateIp != nil {
+		t.Errorf("expected nil PrivateIp when empty")
+	}
+	if minimalReq.CreateVnicDetails.HostnameLabel != nil {
+		t.Errorf("expected nil HostnameLabel when empty")
+	}
+	if minimalReq.CreateVnicDetails.AssignPrivateDnsRecord != nil {
+		t.Errorf("expected nil AssignPrivateDnsRecord when unset")
+	}
+	if len(minimalReq.CreateVnicDetails.NsgIds) != 0 {
+		t.Errorf("expected empty NsgIds when only whitespace entries provided, got %#v", minimalReq.CreateVnicDetails.NsgIds)
+	}
+	if minimalReq.IsPvEncryptionInTransitEnabled != nil {
+		t.Errorf("expected nil IsPvEncryptionInTransitEnabled when disabled")
+	}
+	if minimalReq.InstanceOptions != nil {
+		t.Errorf("expected nil InstanceOptions when DisableLegacyIMDS is false")
+	}
+	if len(minimalReq.Metadata) != 0 {
+		t.Errorf("expected empty Metadata when SSH & CloudInitScript are blank, got %#v", minimalReq.Metadata)
+	}
+}
+
 func TestSortSubnets_PublicFirst(t *testing.T) {
 	subnets := []SubnetItem{
 		{ID: "priv-1", DisplayName: "alpha-private", ProhibitPublicIP: true},
@@ -486,6 +613,52 @@ func TestBuildSDKClients_ConfiguresNoRetryPolicy(t *testing.T) {
 	checkNoRetry("computeClient", computeClient.RetryPolicy())
 	checkNoRetry("networkClient", networkClient.RetryPolicy())
 	checkNoRetry("identityClient", identityClient.RetryPolicy())
+}
+
+func TestBuildSDKClients_IgnoresEnvProxy(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("ALL_PROXY", "socks5://127.0.0.1:1")
+
+	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate test RSA key: %v", err)
+	}
+	keyPEM := string(pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(privKey),
+	}))
+
+	cfg := config.OCIConfig{
+		TenancyOCID: "ocid1.tenancy.oc1..test",
+		UserOCID:    "ocid1.user.oc1..test",
+		Fingerprint: "12:34:56:78:90:ab:cd:ef:12:34:56:78:90:ab:cd:ef",
+		Region:      "ap-tokyo-1",
+	}
+
+	computeClient, networkClient, identityClient, err := buildSDKClients(cfg, "ap-tokyo-1", keyPEM)
+	if err != nil {
+		t.Fatalf("buildSDKClients failed: %v", err)
+	}
+
+	assertDirectClient := func(name string, dispatcher common.HTTPRequestDispatcher) {
+		t.Helper()
+		hc, ok := dispatcher.(*http.Client)
+		if !ok || hc == nil {
+			t.Fatalf("%s: expected *http.Client, got %T", name, dispatcher)
+		}
+		tr, ok := hc.Transport.(*http.Transport)
+		if !ok || tr == nil {
+			t.Fatalf("%s: expected *http.Transport, got %T", name, hc.Transport)
+		}
+		if tr.Proxy != nil {
+			t.Fatalf("%s: expected Transport.Proxy == nil to strictly bypass all proxies", name)
+		}
+	}
+
+	assertDirectClient("computeClient", computeClient.HTTPClient)
+	assertDirectClient("networkClient", networkClient.HTTPClient)
+	assertDirectClient("identityClient", identityClient.HTTPClient)
 }
 
 func TestOCIClient_DiscoverCacheAndObserve429(t *testing.T) {

@@ -451,6 +451,41 @@ export function DashboardPage({
                     </div>
                   </div>
 
+                  {status.result.ipv6_address && (
+                    <div className="min-w-0 sm:col-span-2">
+                      <div className="text-xs text-slate-500 dark:text-slate-400">
+                        IPv6 地址
+                      </div>
+                      <div className="mt-1 flex items-center gap-1.5">
+                        <span
+                          className="truncate font-mono text-xs font-semibold text-indigo-700 dark:text-indigo-300"
+                          title={status.result.ipv6_address}
+                        >
+                          {status.result.ipv6_address}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleCopy(
+                              'ipv6',
+                              status.result!.ipv6_address!,
+                              'IPv6 地址'
+                            )
+                          }
+                          className="shrink-0 rounded-lg p-1 text-slate-400 transition-colors hover:bg-slate-200/70 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-white/10 dark:hover:text-slate-100"
+                          title="复制 IPv6 地址"
+                          aria-label="复制 IPv6 地址"
+                        >
+                          {copiedKey === 'ipv6' ? (
+                            <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   <div className="min-w-0">
                     <div className="text-xs text-slate-500 dark:text-slate-400">
                       实例 OCID
@@ -632,6 +667,12 @@ export function DashboardPage({
                           )}
                           {hasOciCredentials ? 'OCI 凭据就绪' : '凭据未完善'}
                         </span>
+
+                        {activePreset.assign_ipv6_ip && (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-indigo-300/75 bg-indigo-500/[0.12] px-2.5 py-0.5 text-[11px] font-medium text-indigo-700 dark:border-indigo-400/30 dark:bg-indigo-500/15 dark:text-indigo-300">
+                            IPv6
+                          </span>
+                        )}
                       </div>
                     </div>
                   ) : (

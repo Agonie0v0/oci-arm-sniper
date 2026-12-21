@@ -119,7 +119,7 @@ func (n *fakeNotifier) Messages() []NotifyMessage {
 type fakeCloudClient struct {
 	findAliveFn func(ctx context.Context, compartmentID, displayName string) (*config.SniperResult, error)
 	launchFn    func(ctx context.Context, preset config.Preset, ad string) (*config.SniperResult, error)
-	waitIPFn    func(ctx context.Context, instanceID string, timeout time.Duration) (string, string, string, error)
+	waitIPFn    func(ctx context.Context, instanceID string, timeout time.Duration) (string, string, string, string, error)
 }
 
 func (c *fakeCloudClient) FindAliveInstance(ctx context.Context, compartmentID, displayName string) (*config.SniperResult, error) {
@@ -136,11 +136,11 @@ func (c *fakeCloudClient) LaunchInstance(ctx context.Context, preset config.Pres
 	return nil, &AttemptError{Kind: ErrKindCapacity, StatusCode: 500, Code: "InternalError", Message: "Out of host capacity."}
 }
 
-func (c *fakeCloudClient) WaitForInstanceIP(ctx context.Context, instanceID string, timeout time.Duration) (string, string, string, error) {
+func (c *fakeCloudClient) WaitForInstanceIP(ctx context.Context, instanceID string, timeout time.Duration) (string, string, string, string, error) {
 	if c.waitIPFn != nil {
 		return c.waitIPFn(ctx, instanceID, timeout)
 	}
-	return "RUNNING", "203.0.113.10", "10.0.0.5", nil
+	return "RUNNING", "203.0.113.10", "10.0.0.5", "", nil
 }
 
 type fakeClock struct {
@@ -299,11 +299,11 @@ func TestEngine_CapacityRetryWithJitterThenSuccessAndIP(t *testing.T) {
 				MemoryInGBs:        preset.MemoryInGBs,
 			}, nil
 		},
-		waitIPFn: func(_ context.Context, instanceID string, _ time.Duration) (string, string, string, error) {
+		waitIPFn: func(_ context.Context, instanceID string, _ time.Duration) (string, string, string, string, error) {
 			if instanceID != "ocid1.instance.oc1..newarm" {
 				t.Errorf("unexpected instanceID: %s", instanceID)
 			}
-			return "RUNNING", "203.0.113.88", "10.0.0.88", nil
+			return "RUNNING", "203.0.113.88", "10.0.0.88", "2001:db8::88", nil
 		},
 	}
 
@@ -331,8 +331,8 @@ func TestEngine_CapacityRetryWithJitterThenSuccessAndIP(t *testing.T) {
 	if st.Attempts != 3 || st.CapacityErrors != 2 {
 		t.Fatalf("expected 3 attempts / 2 capacity errors, got %d / %d", st.Attempts, st.CapacityErrors)
 	}
-	if st.Result == nil || st.Result.PublicIP != "203.0.113.88" || st.Result.PrivateIP != "10.0.0.88" || st.Result.LifecycleState != "RUNNING" {
-		t.Fatalf("expected populated IP & RUNNING state, got %+v", st.Result)
+	if st.Result == nil || st.Result.PublicIP != "203.0.113.88" || st.Result.PrivateIP != "10.0.0.88" || st.Result.IPv6Address != "2001:db8::88" || st.Result.LifecycleState != "RUNNING" {
+		t.Fatalf("expected populated IP/IPv6 & RUNNING state, got %+v", st.Result)
 	}
 
 	// Verify AD round-robin: AD-1 -> AD-2 -> AD-1.
@@ -351,6 +351,26 @@ func TestEngine_CapacityRetryWithJitterThenSuccessAndIP(t *testing.T) {
 	if len(msgs) != 1 || msgs[0].Event != NotifySuccess {
 		t.Fatalf("expected 1 NotifySuccess, got %+v", msgs)
 	}
+	foundIPv6Field := false
+	for _, f := range msgs[0].Fields {
+		if f[0] == "IPv6 地址" && f[1] == "2001:db8::88" {
+			foundIPv6Field = true
+			break
+		}
+	}
+	if !foundIPv6Field {
+		t.Fatalf("expected IPv6 地址 field in success notification, got %+v", msgs[0].Fields)
+	}
+	foundIPv6Log := false
+	for _, entry := range hub.Recent(0) {
+		if strings.Contains(entry.Message, "2001:db8::88") {
+			foundIPv6Log = true
+			break
+		}
+	}
+	if !foundIPv6Log {
+		t.Fatal("expected IPv6 address to be logged on success")
+	}
 }
 
 func TestEngine_IPWaitErrorPreservesSucceededState(t *testing.T) {
@@ -368,8 +388,8 @@ func TestEngine_IPWaitErrorPreservesSucceededState(t *testing.T) {
 				AvailabilityDomain: ad,
 			}, nil
 		},
-		waitIPFn: func(_ context.Context, _ string, _ time.Duration) (string, string, string, error) {
-			return "", "", "", errors.New("ip lookup timeout")
+		waitIPFn: func(_ context.Context, _ string, _ time.Duration) (string, string, string, string, error) {
+			return "", "", "", "", errors.New("ip lookup timeout")
 		},
 	}
 

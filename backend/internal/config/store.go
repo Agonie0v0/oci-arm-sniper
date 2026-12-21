@@ -2,11 +2,13 @@ package config
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -150,46 +152,58 @@ func starterPresets() []Preset {
 
 	return []Preset{
 		{
-			ID:                  "arm-2c12g",
-			Name:                "东京 ARM 2C 12G (推荐)",
-			Description:         "Always Free 经典均衡配置，适合东京区抢机",
-			DisplayName:         "ARM",
-			Region:              defaultRegion,
-			AvailabilityDomains: []string{},
-			Shape:               "VM.Standard.A1.Flex",
-			OCPUs:               2,
-			MemoryInGBs:         12,
-			BootVolumeSizeInGBs: 50,
-			AssignPublicIP:      true,
-			Retry:               defaultRetry,
+			ID:                     "arm-2c12g",
+			Name:                   "东京 ARM 2C 12G (推荐)",
+			Description:            "Always Free 经典均衡配置，适合东京区抢机",
+			DisplayName:            "ARM",
+			Region:                 defaultRegion,
+			AvailabilityDomains:    []string{},
+			Shape:                  "VM.Standard.A1.Flex",
+			OCPUs:                  2,
+			MemoryInGBs:            12,
+			BootVolumeSizeInGBs:    50,
+			BootVolumeVpusPerGB:    10,
+			AssignPublicIP:         true,
+			AssignIPv6IP:           false,
+			AssignPrivateDNSRecord: true,
+			NsgIDs:                 []string{},
+			Retry:                  defaultRetry,
 		},
 		{
-			ID:                  "arm-4c24g",
-			Name:                "ARM 4C 24G (满血)",
-			Description:         "Always Free 最大免费 ARM 规格",
-			DisplayName:         "ARM",
-			Region:              defaultRegion,
-			AvailabilityDomains: []string{},
-			Shape:               "VM.Standard.A1.Flex",
-			OCPUs:               4,
-			MemoryInGBs:         24,
-			BootVolumeSizeInGBs: 50,
-			AssignPublicIP:      true,
-			Retry:               defaultRetry,
+			ID:                     "arm-4c24g",
+			Name:                   "ARM 4C 24G (满血)",
+			Description:            "Always Free 最大免费 ARM 规格",
+			DisplayName:            "ARM",
+			Region:                 defaultRegion,
+			AvailabilityDomains:    []string{},
+			Shape:                  "VM.Standard.A1.Flex",
+			OCPUs:                  4,
+			MemoryInGBs:            24,
+			BootVolumeSizeInGBs:    50,
+			BootVolumeVpusPerGB:    10,
+			AssignPublicIP:         true,
+			AssignIPv6IP:           false,
+			AssignPrivateDNSRecord: true,
+			NsgIDs:                 []string{},
+			Retry:                  defaultRetry,
 		},
 		{
-			ID:                  "arm-1c6g",
-			Name:                "ARM 1C 6G (轻量)",
-			Description:         "更小规格，空闲碎片命中率略高",
-			DisplayName:         "ARM",
-			Region:              defaultRegion,
-			AvailabilityDomains: []string{},
-			Shape:               "VM.Standard.A1.Flex",
-			OCPUs:               1,
-			MemoryInGBs:         6,
-			BootVolumeSizeInGBs: 50,
-			AssignPublicIP:      true,
-			Retry:               defaultRetry,
+			ID:                     "arm-1c6g",
+			Name:                   "ARM 1C 6G (轻量)",
+			Description:            "更小规格，空闲碎片命中率略高",
+			DisplayName:            "ARM",
+			Region:                 defaultRegion,
+			AvailabilityDomains:    []string{},
+			Shape:                  "VM.Standard.A1.Flex",
+			OCPUs:                  1,
+			MemoryInGBs:            6,
+			BootVolumeSizeInGBs:    50,
+			BootVolumeVpusPerGB:    10,
+			AssignPublicIP:         true,
+			AssignIPv6IP:           false,
+			AssignPrivateDNSRecord: true,
+			NsgIDs:                 []string{},
+			Retry:                  defaultRetry,
 		},
 	}
 }
@@ -225,6 +239,14 @@ func normalizeLoadedConfig(cfg *AppConfig, dataDir string) (bool, error) {
 		for i := range cfg.Presets {
 			if cfg.Presets[i].AvailabilityDomains == nil {
 				cfg.Presets[i].AvailabilityDomains = []string{}
+				dirty = true
+			}
+			if cfg.Presets[i].NsgIDs == nil {
+				cfg.Presets[i].NsgIDs = []string{}
+				dirty = true
+			}
+			if cfg.Presets[i].BootVolumeVpusPerGB == 0 {
+				cfg.Presets[i].BootVolumeVpusPerGB = 10
 				dirty = true
 			}
 			if cfg.Presets[i].Retry.MinIntervalSec > 0 && cfg.Presets[i].Retry.MinIntervalSec < 60 {
@@ -490,6 +512,20 @@ func ValidatePreset(p Preset) error {
 	}
 	if p.BootVolumeSizeInGBs != 0 && p.BootVolumeSizeInGBs < 50 {
 		return errors.New("引导卷大小不能小于 50 GB")
+	}
+	if p.BootVolumeVpusPerGB != 0 && (p.BootVolumeVpusPerGB < 10 || p.BootVolumeVpusPerGB > 120) {
+		return errors.New("引导卷性能 VPU/GB 需在 10~120 之间")
+	}
+	if ip := strings.TrimSpace(p.PrivateIP); ip != "" {
+		parsed := net.ParseIP(ip)
+		if parsed == nil || parsed.To4() == nil {
+			return errors.New("自定义内网 IPv4 格式无效")
+		}
+	}
+	if strings.TrimSpace(p.CloudInitScript) != "" {
+		if base64.StdEncoding.EncodedLen(len(p.CloudInitScript)) > 30000 {
+			return errors.New("Cloud-Init 初始化脚本过长（Base64 编码后不能超过 30000 字节）")
+		}
 	}
 	if p.Retry.MinIntervalSec < 60 {
 		return errors.New("为防止触发甲骨文云限流，最小重试间隔不能小于 60 秒")
@@ -858,6 +894,8 @@ func clonePreset(in Preset) Preset {
 	out := in
 	out.AvailabilityDomains = make([]string, len(in.AvailabilityDomains))
 	copy(out.AvailabilityDomains, in.AvailabilityDomains)
+	out.NsgIDs = make([]string, len(in.NsgIDs))
+	copy(out.NsgIDs, in.NsgIDs)
 	return out
 }
 

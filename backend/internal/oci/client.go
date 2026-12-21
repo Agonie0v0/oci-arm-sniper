@@ -2,10 +2,12 @@ package oci
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"sort"
@@ -33,6 +35,8 @@ type SubnetItem struct {
 	ID               string `json:"id"`
 	DisplayName      string `json:"display_name"`
 	CIDRBlock        string `json:"cidr_block"`
+	IPv6CIDRBlock    string `json:"ipv6_cidr_block,omitempty"`
+	SupportsIPv6     bool   `json:"supports_ipv6"`
 	VcnID            string `json:"vcn_id"`
 	ProhibitPublicIP bool   `json:"prohibit_public_ip"`
 }
@@ -55,6 +59,7 @@ type InstanceSummary struct {
 	AvailabilityDomain string `json:"availability_domain"`
 	PublicIP           string `json:"public_ip"`
 	PrivateIP          string `json:"private_ip"`
+	IPv6Address        string `json:"ipv6_address,omitempty"`
 }
 
 // TestConnectionResult holds the outcome of an OCI connectivity check.
@@ -147,7 +152,7 @@ func (e *LaunchError) Unwrap() error {
 type Client interface {
 	FindAliveInstance(ctx context.Context, compartmentID, displayName string) (*InstanceSummary, error)
 	LaunchInstance(ctx context.Context, preset config.Preset, ad string) (*config.SniperResult, error)
-	WaitForInstanceIP(ctx context.Context, instanceID string, timeout time.Duration) (lifecycleState, publicIP, privateIP string, err error)
+	WaitForInstanceIP(ctx context.Context, instanceID string, timeout time.Duration) (lifecycleState, publicIP, privateIP, ipv6 string, err error)
 	Preflight(ctx context.Context, preset config.Preset) (*PreflightResult, error)
 	TestConnection(ctx context.Context) (*TestConnectionResult, error)
 	Discover(ctx context.Context, region, shape, compartmentID string) (*DiscoverResult, error)
@@ -233,6 +238,32 @@ func (c *ociClient) observeErr(err error) {
 	}
 }
 
+// newDirectHTTPClient builds an *http.Client that strictly bypasses all HTTP/HTTPS/SOCKS
+// proxy environment variables (HTTP_PROXY, HTTPS_PROXY, ALL_PROXY) and any external proxy.
+func newDirectHTTPClient() *http.Client {
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+	transport.Proxy = nil
+	return &http.Client{
+		Transport: transport,
+		Timeout:   60 * time.Second,
+	}
+}
+
 func buildSDKClients(cfg config.OCIConfig, region, keyPEM string) (core.ComputeClient, core.VirtualNetworkClient, identity.IdentityClient, error) {
 	var passphrasePtr *string
 	if cfg.Passphrase != "" {
@@ -269,6 +300,11 @@ func buildSDKClients(cfg config.OCIConfig, region, keyPEM string) (core.ComputeC
 	computeClient.SetCustomClientConfiguration(customCfg)
 	networkClient.SetCustomClientConfiguration(customCfg)
 	identityClient.SetCustomClientConfiguration(customCfg)
+
+	directClient := newDirectHTTPClient()
+	computeClient.HTTPClient = directClient
+	networkClient.HTTPClient = directClient
+	identityClient.HTTPClient = directClient
 
 	return computeClient, networkClient, identityClient, nil
 }
@@ -401,6 +437,39 @@ func buildLaunchInstanceRequest(compartmentID string, preset config.Preset, ad s
 	if preset.BootVolumeSizeInGBs > 0 {
 		sourceDetails.BootVolumeSizeInGBs = common.Int64(preset.BootVolumeSizeInGBs)
 	}
+	if preset.BootVolumeVpusPerGB >= 10 {
+		sourceDetails.BootVolumeVpusPerGB = common.Int64(preset.BootVolumeVpusPerGB)
+	}
+
+	vnicDetails := &core.CreateVnicDetails{
+		SubnetId:       common.String(preset.SubnetID),
+		AssignPublicIp: common.Bool(preset.AssignPublicIP),
+		DisplayName:    common.String(preset.DisplayName + "-vnic"),
+	}
+	if preset.AssignIPv6IP {
+		vnicDetails.AssignIpv6Ip = common.Bool(true)
+	}
+	if preset.AssignPrivateDNSRecord {
+		vnicDetails.AssignPrivateDnsRecord = common.Bool(true)
+	}
+	if hl := strings.TrimSpace(preset.HostnameLabel); hl != "" {
+		vnicDetails.HostnameLabel = common.String(hl)
+		vnicDetails.AssignPrivateDnsRecord = common.Bool(true)
+	}
+	if privIP := strings.TrimSpace(preset.PrivateIP); privIP != "" {
+		vnicDetails.PrivateIp = common.String(privIP)
+	}
+	if len(preset.NsgIDs) > 0 {
+		nsgs := make([]string, 0, len(preset.NsgIDs))
+		for _, id := range preset.NsgIDs {
+			if trimmed := strings.TrimSpace(id); trimmed != "" {
+				nsgs = append(nsgs, trimmed)
+			}
+		}
+		if len(nsgs) > 0 {
+			vnicDetails.NsgIds = nsgs
+		}
+	}
 
 	details := core.LaunchInstanceDetails{
 		AvailabilityDomain: common.String(ad),
@@ -408,11 +477,7 @@ func buildLaunchInstanceRequest(compartmentID string, preset config.Preset, ad s
 		DisplayName:        common.String(preset.DisplayName),
 		Shape:              common.String(preset.Shape),
 		SourceDetails:      sourceDetails,
-		CreateVnicDetails: &core.CreateVnicDetails{
-			SubnetId:       common.String(preset.SubnetID),
-			AssignPublicIp: common.Bool(preset.AssignPublicIP),
-			DisplayName:    common.String(preset.DisplayName + "-vnic"),
-		},
+		CreateVnicDetails:  vnicDetails,
 	}
 
 	if isFlexShape(preset.Shape, preset.OCPUs, preset.MemoryInGBs) {
@@ -426,10 +491,25 @@ func buildLaunchInstanceRequest(compartmentID string, preset config.Preset, ad s
 		details.FaultDomain = common.String(fd)
 	}
 
-	if sshKey := strings.TrimSpace(preset.SSHPublicKey); sshKey != "" {
-		details.Metadata = map[string]string{
-			"ssh_authorized_keys": sshKey,
+	if preset.IsPvEncryptionInTransitEnabled {
+		details.IsPvEncryptionInTransitEnabled = common.Bool(true)
+	}
+
+	if preset.DisableLegacyIMDS {
+		details.InstanceOptions = &core.InstanceOptions{
+			AreLegacyImdsEndpointsDisabled: common.Bool(true),
 		}
+	}
+
+	metadata := make(map[string]string)
+	if sshKey := strings.TrimSpace(preset.SSHPublicKey); sshKey != "" {
+		metadata["ssh_authorized_keys"] = sshKey
+	}
+	if strings.TrimSpace(preset.CloudInitScript) != "" {
+		metadata["user_data"] = base64.StdEncoding.EncodeToString([]byte(preset.CloudInitScript))
+	}
+	if len(metadata) > 0 {
+		details.Metadata = metadata
 	}
 
 	return core.LaunchInstanceRequest{
@@ -509,15 +589,16 @@ func (c *ociClient) FindAliveInstance(ctx context.Context, compartmentID, displa
 		return nil, nil
 	}
 	result := instances[0]
-	pubIP, privIP := c.lookupInstanceIPs(ctx, c.compute, c.network, effectiveCompartment, result.ID, CategoryInstanceCheck)
+	pubIP, privIP, ipv6 := c.lookupInstanceIPs(ctx, c.compute, c.network, effectiveCompartment, result.ID, CategoryInstanceCheck, true)
 	result.PublicIP = pubIP
 	result.PrivateIP = privIP
+	result.IPv6Address = ipv6
 	return &result, nil
 }
 
 // WaitForInstanceIP polls GetInstance every 15 seconds until RUNNING (or timeout/cancel),
-// then queries VNIC attachments to resolve public and private IP addresses.
-func (c *ociClient) WaitForInstanceIP(ctx context.Context, instanceID string, timeout time.Duration) (lifecycleState, publicIP, privateIP string, err error) {
+// then queries VNIC attachments to resolve public, private, and IPv6 addresses.
+func (c *ociClient) WaitForInstanceIP(ctx context.Context, instanceID string, timeout time.Duration) (lifecycleState, publicIP, privateIP, ipv6 string, err error) {
 	waitCtx := ctx
 	var cancel context.CancelFunc
 	if timeout > 0 {
@@ -535,7 +616,7 @@ func (c *ociClient) WaitForInstanceIP(ctx context.Context, instanceID string, ti
 				default:
 				}
 			}
-			return "", "", "", waitCtx.Err()
+			return "", "", "", "", waitCtx.Err()
 		case <-timer.C:
 		}
 	}
@@ -576,10 +657,10 @@ func (c *ociClient) WaitForInstanceIP(ctx context.Context, instanceID string, ti
 	}
 	if done {
 		if checkErr != nil {
-			return lifecycleState, "", "", checkErr
+			return lifecycleState, "", "", "", checkErr
 		}
-		publicIP, privateIP = c.lookupInstanceIPs(waitCtx, c.compute, c.network, compartmentID, instanceID, CategoryIPWait)
-		return lifecycleState, publicIP, privateIP, nil
+		publicIP, privateIP, ipv6 = c.lookupInstanceIPs(waitCtx, c.compute, c.network, compartmentID, instanceID, CategoryIPWait, true)
+		return lifecycleState, publicIP, privateIP, ipv6, nil
 	}
 
 	ticker := time.NewTicker(waitInstancePollInterval)
@@ -588,7 +669,7 @@ func (c *ociClient) WaitForInstanceIP(ctx context.Context, instanceID string, ti
 	for {
 		select {
 		case <-waitCtx.Done():
-			return lifecycleState, publicIP, privateIP, waitCtx.Err()
+			return lifecycleState, publicIP, privateIP, ipv6, waitCtx.Err()
 		case <-ticker.C:
 			done, state, checkErr = checkOnce()
 			if state != "" {
@@ -596,10 +677,10 @@ func (c *ociClient) WaitForInstanceIP(ctx context.Context, instanceID string, ti
 			}
 			if done {
 				if checkErr != nil {
-					return lifecycleState, "", "", checkErr
+					return lifecycleState, "", "", "", checkErr
 				}
-				publicIP, privateIP = c.lookupInstanceIPs(waitCtx, c.compute, c.network, compartmentID, instanceID, CategoryIPWait)
-				return lifecycleState, publicIP, privateIP, nil
+				publicIP, privateIP, ipv6 = c.lookupInstanceIPs(waitCtx, c.compute, c.network, compartmentID, instanceID, CategoryIPWait, true)
+				return lifecycleState, publicIP, privateIP, ipv6, nil
 			}
 		}
 	}
@@ -625,7 +706,7 @@ func (c *ociClient) TestConnection(ctx context.Context) (*TestConnectionResult, 
 	}
 	if len(instances) <= testConnectionMaxIPFetch {
 		for i := range instances {
-			pubIP, privIP := c.lookupInstanceIPs(ctx, c.compute, c.network, effectiveCompartment, instances[i].ID, CategoryTest)
+			pubIP, privIP, _ := c.lookupInstanceIPs(ctx, c.compute, c.network, effectiveCompartment, instances[i].ID, CategoryTest, false)
 			instances[i].PublicIP = pubIP
 			instances[i].PrivateIP = privIP
 		}
@@ -814,6 +895,12 @@ func (c *ociClient) Preflight(ctx context.Context, preset config.Preset) (*Prefl
 				Passed:  false,
 				Message: fmt.Sprintf("Subnet %q prohibits public IPs, but assign_public_ip is enabled", derefString(subnetResp.DisplayName)),
 			})
+		} else if preset.AssignIPv6IP && derefString(subnetResp.Ipv6CidrBlock) == "" && len(subnetResp.Ipv6CidrBlocks) == 0 {
+			checks = append(checks, PreflightCheck{
+				Name:    "Subnet",
+				Passed:  false,
+				Message: "已开启自动分配 IPv6，但所选子网未配置 IPv6 CIDR 前缀，请先在甲骨文后台为 VCN/子网开启 IPv6 或关闭此开关",
+			})
 		} else {
 			checks = append(checks, PreflightCheck{
 				Name:    "Subnet",
@@ -979,10 +1066,16 @@ func (c *ociClient) listSubnets(ctx context.Context, networkClient core.VirtualN
 			if s.LifecycleState == core.SubnetLifecycleStateTerminated || s.LifecycleState == core.SubnetLifecycleStateTerminating {
 				continue
 			}
+			ipv6CIDR := strings.TrimSpace(derefString(s.Ipv6CidrBlock))
+			if ipv6CIDR == "" && len(s.Ipv6CidrBlocks) > 0 {
+				ipv6CIDR = strings.TrimSpace(s.Ipv6CidrBlocks[0])
+			}
 			subnets = append(subnets, SubnetItem{
 				ID:               derefString(s.Id),
 				DisplayName:      derefString(s.DisplayName),
 				CIDRBlock:        derefString(s.CidrBlock),
+				IPv6CIDRBlock:    ipv6CIDR,
+				SupportsIPv6:     ipv6CIDR != "",
 				VcnID:            derefString(s.VcnId),
 				ProhibitPublicIP: derefBool(s.ProhibitPublicIpOnVnic),
 			})
@@ -1117,7 +1210,7 @@ func (c *ociClient) listAliveInstances(
 			instID := derefString(inst.Id)
 			var pubIP, privIP string
 			if withIPs {
-				pubIP, privIP = c.lookupInstanceIPs(ctx, computeClient, networkClient, compartmentID, instID, category)
+				pubIP, privIP, _ = c.lookupInstanceIPs(ctx, computeClient, networkClient, compartmentID, instID, category, false)
 			}
 
 			instances = append(instances, InstanceSummary{
@@ -1140,12 +1233,18 @@ func (c *ociClient) listAliveInstances(
 	return instances, nil
 }
 
-func (c *ociClient) lookupInstanceIPs(ctx context.Context, computeClient core.ComputeClient, networkClient core.VirtualNetworkClient, compartmentID, instanceID, category string) (publicIP, privateIP string) {
+func (c *ociClient) lookupInstanceIPs(
+	ctx context.Context,
+	computeClient core.ComputeClient,
+	networkClient core.VirtualNetworkClient,
+	compartmentID, instanceID, category string,
+	fetchIPv6 bool,
+) (publicIP, privateIP, ipv6 string) {
 	if instanceID == "" {
-		return "", ""
+		return "", "", ""
 	}
 	if err := c.beforeCall(ctx, category); err != nil {
-		return "", ""
+		return "", "", ""
 	}
 	attachResp, err := computeClient.ListVnicAttachments(ctx, core.ListVnicAttachmentsRequest{
 		CompartmentId: common.String(compartmentID),
@@ -1153,10 +1252,11 @@ func (c *ociClient) lookupInstanceIPs(ctx context.Context, computeClient core.Co
 	})
 	if err != nil {
 		c.observeErr(err)
-		return "", ""
+		return "", "", ""
 	}
 
 	var fallbackPub, fallbackPriv string
+	var fallbackVnicID *string
 	for _, att := range attachResp.Items {
 		if att.VnicId == nil || *att.VnicId == "" {
 			continue
@@ -1179,14 +1279,50 @@ func (c *ociClient) lookupInstanceIPs(ctx context.Context, computeClient core.Co
 		pub := derefString(vnicResp.PublicIp)
 		priv := derefString(vnicResp.PrivateIp)
 		if derefBool(vnicResp.IsPrimary) {
-			return pub, priv
+			var v6 string
+			if fetchIPv6 {
+				v6 = c.lookupVnicIPv6(ctx, networkClient, att.VnicId, category)
+			}
+			return pub, priv, v6
 		}
-		if fallbackPub == "" && fallbackPriv == "" {
+		if fallbackPub == "" && fallbackPriv == "" && fallbackVnicID == nil {
 			fallbackPub, fallbackPriv = pub, priv
+			fallbackVnicID = att.VnicId
 		}
 	}
 
-	return fallbackPub, fallbackPriv
+	var fallbackV6 string
+	if fetchIPv6 && fallbackVnicID != nil {
+		fallbackV6 = c.lookupVnicIPv6(ctx, networkClient, fallbackVnicID, category)
+	}
+	return fallbackPub, fallbackPriv, fallbackV6
+}
+
+func (c *ociClient) lookupVnicIPv6(
+	ctx context.Context,
+	networkClient core.VirtualNetworkClient,
+	vnicID *string,
+	category string,
+) string {
+	if vnicID == nil || *vnicID == "" {
+		return ""
+	}
+	if err := c.beforeCall(ctx, category); err != nil {
+		return ""
+	}
+	resp, err := networkClient.ListIpv6s(ctx, core.ListIpv6sRequest{
+		VnicId: vnicID,
+	})
+	if err != nil {
+		c.observeErr(err)
+		return ""
+	}
+	for _, item := range resp.Items {
+		if addr := strings.TrimSpace(derefString(item.IpAddress)); addr != "" {
+			return addr
+		}
+	}
+	return ""
 }
 
 func derefString(s *string) string {

@@ -54,6 +54,7 @@ func (a *ociCloudAdapter) FindAliveInstance(ctx context.Context, compartmentID, 
 		Shape:              inst.Shape,
 		PublicIP:           inst.PublicIP,
 		PrivateIP:          inst.PrivateIP,
+		IPv6Address:        inst.IPv6Address,
 	}, nil
 }
 
@@ -65,7 +66,7 @@ func (a *ociCloudAdapter) LaunchInstance(ctx context.Context, preset config.Pres
 	return res, nil
 }
 
-func (a *ociCloudAdapter) WaitForInstanceIP(ctx context.Context, instanceID string, timeout time.Duration) (string, string, string, error) {
+func (a *ociCloudAdapter) WaitForInstanceIP(ctx context.Context, instanceID string, timeout time.Duration) (string, string, string, string, error) {
 	return a.client.WaitForInstanceIP(ctx, instanceID, timeout)
 }
 

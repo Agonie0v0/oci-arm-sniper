@@ -78,22 +78,31 @@ func (c OCIConfig) EffectiveCompartment() string {
 
 // Preset is a named, reusable instance sniping profile.
 type Preset struct {
-	ID                  string      `json:"id"`
-	Name                string      `json:"name"`
-	Description         string      `json:"description"`
-	DisplayName         string      `json:"display_name"`
-	Region              string      `json:"region"`
-	AvailabilityDomains []string    `json:"availability_domains"`
-	FaultDomain         string      `json:"fault_domain"`
-	Shape               string      `json:"shape"`
-	OCPUs               float32     `json:"ocpus"`
-	MemoryInGBs         float32     `json:"memory_in_gbs"`
-	BootVolumeSizeInGBs int64       `json:"boot_volume_size_in_gbs"`
-	SubnetID            string      `json:"subnet_id"`
-	ImageID             string      `json:"image_id"`
-	AssignPublicIP      bool        `json:"assign_public_ip"`
-	SSHPublicKey        string      `json:"ssh_public_key"`
-	Retry               RetryConfig `json:"retry"`
+	ID                             string      `json:"id"`
+	Name                           string      `json:"name"`
+	Description                    string      `json:"description"`
+	DisplayName                    string      `json:"display_name"`
+	Region                         string      `json:"region"`
+	AvailabilityDomains            []string    `json:"availability_domains"`
+	FaultDomain                    string      `json:"fault_domain"`
+	Shape                          string      `json:"shape"`
+	OCPUs                          float32     `json:"ocpus"`
+	MemoryInGBs                    float32     `json:"memory_in_gbs"`
+	BootVolumeSizeInGBs            int64       `json:"boot_volume_size_in_gbs"`
+	BootVolumeVpusPerGB            int64       `json:"boot_volume_vpus_per_gb"`
+	SubnetID                       string      `json:"subnet_id"`
+	ImageID                        string      `json:"image_id"`
+	AssignPublicIP                 bool        `json:"assign_public_ip"`
+	AssignIPv6IP                   bool        `json:"assign_ipv6_ip"`
+	AssignPrivateDNSRecord         bool        `json:"assign_private_dns_record"`
+	PrivateIP                      string      `json:"private_ip"`
+	HostnameLabel                  string      `json:"hostname_label"`
+	NsgIDs                         []string    `json:"nsg_ids"`
+	IsPvEncryptionInTransitEnabled bool        `json:"is_pv_encryption_in_transit_enabled"`
+	DisableLegacyIMDS              bool        `json:"disable_legacy_imds"`
+	SSHPublicKey                   string      `json:"ssh_public_key"`
+	CloudInitScript                string      `json:"cloud_init_script"`
+	Retry                          RetryConfig `json:"retry"`
 }
 
 // EffectiveRegion returns Preset.Region if set, otherwise falls back to OCIConfig.Region.
@@ -223,6 +232,7 @@ type SniperResult struct {
 	MemoryInGBs        float32 `json:"memory_in_gbs"`
 	PublicIP           string  `json:"public_ip"`
 	PrivateIP          string  `json:"private_ip"`
+	IPv6Address        string  `json:"ipv6_address,omitempty"`
 }
 
 // SniperStatus is the live telemetry snapshot shared over REST and SSE.

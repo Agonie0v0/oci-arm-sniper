@@ -24,6 +24,8 @@ import {
   Layers,
   Network,
   Disc3,
+  ChevronDown,
+  Settings2,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
@@ -65,10 +67,36 @@ const OS_FILTERS: Array<{ value: OsFilter; label: string }> = [
 const OPTION_CLASS =
   'bg-white text-slate-800 dark:bg-slate-900 dark:text-slate-100';
 
+const VPU_OPTIONS: Array<{ value: number; label: string }> = [
+  { value: 10, label: '10 · 平衡 (默认)' },
+  { value: 20, label: '20 · 更高性能' },
+  { value: 30, label: '30 · 超高性能' },
+  { value: 60, label: '60' },
+  { value: 120, label: '120' },
+];
+
+function parseNsgIds(raw: string): string[] {
+  return raw
+    .split(/[,，]/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
 function clonePreset(p: Preset): Preset {
   return {
     ...p,
     availability_domains: [...(p.availability_domains ?? [])],
+    boot_volume_vpus_per_gb: p.boot_volume_vpus_per_gb || 10,
+    assign_ipv6_ip: Boolean(p.assign_ipv6_ip),
+    assign_private_dns_record: p.assign_private_dns_record ?? true,
+    private_ip: p.private_ip ?? '',
+    hostname_label: p.hostname_label ?? '',
+    nsg_ids: [...(p.nsg_ids || [])],
+    is_pv_encryption_in_transit_enabled: Boolean(
+      p.is_pv_encryption_in_transit_enabled
+    ),
+    disable_legacy_imds: Boolean(p.disable_legacy_imds),
+    cloud_init_script: p.cloud_init_script ?? '',
     retry: {
       max_hours: p.retry?.max_hours ?? 48,
       min_interval_sec: p.retry?.min_interval_sec ?? 180,
@@ -92,9 +120,20 @@ function serializePreset(p: Preset): string {
     ocpus: p.ocpus,
     memory_in_gbs: p.memory_in_gbs,
     boot_volume_size_in_gbs: p.boot_volume_size_in_gbs,
+    boot_volume_vpus_per_gb: p.boot_volume_vpus_per_gb || 10,
     subnet_id: p.subnet_id,
     image_id: p.image_id,
     assign_public_ip: p.assign_public_ip,
+    assign_ipv6_ip: Boolean(p.assign_ipv6_ip),
+    assign_private_dns_record: p.assign_private_dns_record ?? true,
+    private_ip: p.private_ip ?? '',
+    hostname_label: p.hostname_label ?? '',
+    nsg_ids: p.nsg_ids ?? [],
+    is_pv_encryption_in_transit_enabled: Boolean(
+      p.is_pv_encryption_in_transit_enabled
+    ),
+    disable_legacy_imds: Boolean(p.disable_legacy_imds),
+    cloud_init_script: p.cloud_init_script ?? '',
     ssh_public_key: p.ssh_public_key,
     retry: p.retry,
   });
@@ -129,6 +168,8 @@ export function PresetsPage({
   const [manualImageMode, setManualImageMode] = useState(false);
   const [manualAdInput, setManualAdInput] = useState('');
   const [osFilter, setOsFilter] = useState<OsFilter>('ALL');
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [nsgInput, setNsgInput] = useState('');
 
   // SSH Key generation state
   const [generatingSsh, setGeneratingSsh] = useState(false);
@@ -159,6 +200,7 @@ export function PresetsPage({
       setSelectedId('');
       const empty = createEmptyPreset(defaultRegionRef.current);
       setDraft(empty);
+      setNsgInput('');
       setGeneratedKeyPair(null);
       setCustomRegionMode(
         !COMMON_OCI_REGIONS.some((r) => r.code === empty.region)
@@ -176,8 +218,10 @@ export function PresetsPage({
     const target =
       presets.find((p) => p.id === activePresetId) ?? presets[0] ?? null;
     if (target) {
+      const cloned = clonePreset(target);
       setSelectedId(target.id);
-      setDraft(clonePreset(target));
+      setDraft(cloned);
+      setNsgInput(cloned.nsg_ids.join(', '));
       setCustomRegionMode(
         Boolean(target.region) &&
           !COMMON_OCI_REGIONS.some((r) => r.code === target.region)
@@ -187,6 +231,7 @@ export function PresetsPage({
       setSelectedId('');
       const empty = createEmptyPreset(defaultRegion);
       setDraft(empty);
+      setNsgInput('');
       setCustomRegionMode(
         !COMMON_OCI_REGIONS.some((r) => r.code === empty.region)
       );
@@ -212,8 +257,10 @@ export function PresetsPage({
     ) {
       const nextPreset = presets.find((p) => p.id === activePresetId);
       if (nextPreset) {
+        const cloned = clonePreset(nextPreset);
         setSelectedId(nextPreset.id);
-        setDraft(clonePreset(nextPreset));
+        setDraft(cloned);
+        setNsgInput(cloned.nsg_ids.join(', '));
         setGeneratedKeyPair(null);
         setCustomRegionMode(
           Boolean(nextPreset.region) &&
@@ -225,9 +272,11 @@ export function PresetsPage({
   }, [activePresetId, presets, isCreatingNew, isDirty]);
 
   const selectPreset = (preset: Preset) => {
+    const cloned = clonePreset(preset);
     setIsCreatingNew(false);
     setSelectedId(preset.id);
-    setDraft(clonePreset(preset));
+    setDraft(cloned);
+    setNsgInput(cloned.nsg_ids.join(', '));
     setGeneratedKeyPair(null);
     setCustomRegionMode(
       Boolean(preset.region) &&
@@ -240,6 +289,7 @@ export function PresetsPage({
     setSelectedId('');
     const empty = createEmptyPreset(defaultRegion);
     setDraft(empty);
+    setNsgInput('');
     setGeneratedKeyPair(null);
     setCustomRegionMode(
       !COMMON_OCI_REGIONS.some((r) => r.code === empty.region)
@@ -253,6 +303,7 @@ export function PresetsPage({
     copy.id = '';
     copy.name = `${preset.name} (副本)`;
     setDraft(copy);
+    setNsgInput(copy.nsg_ids.join(', '));
     setGeneratedKeyPair(null);
     setCustomRegionMode(
       Boolean(copy.region) &&
@@ -424,8 +475,20 @@ export function PresetsPage({
         ocpus: Number(draft.ocpus) || 1,
         memory_in_gbs: Number(draft.memory_in_gbs) || 1,
         boot_volume_size_in_gbs: Number(draft.boot_volume_size_in_gbs) || 50,
+        boot_volume_vpus_per_gb: Number(draft.boot_volume_vpus_per_gb) || 10,
         subnet_id: draft.subnet_id.trim(),
         image_id: draft.image_id.trim(),
+        assign_public_ip: Boolean(draft.assign_public_ip),
+        assign_ipv6_ip: Boolean(draft.assign_ipv6_ip),
+        assign_private_dns_record: draft.assign_private_dns_record ?? true,
+        private_ip: draft.private_ip.trim(),
+        hostname_label: draft.hostname_label.trim(),
+        nsg_ids: parseNsgIds(nsgInput),
+        is_pv_encryption_in_transit_enabled: Boolean(
+          draft.is_pv_encryption_in_transit_enabled
+        ),
+        disable_legacy_imds: Boolean(draft.disable_legacy_imds),
+        cloud_init_script: draft.cloud_init_script,
         ssh_public_key: draft.ssh_public_key.trim(),
         retry: {
           max_hours: Number(draft.retry.max_hours) || 48,
@@ -440,14 +503,18 @@ export function PresetsPage({
 
       if (isCreatingNew || !draft.id) {
         const res = await api.createPreset(payload);
+        const cloned = clonePreset(res.preset);
         setIsCreatingNew(false);
         setSelectedId(res.preset.id);
-        setDraft(clonePreset(res.preset));
+        setDraft(cloned);
+        setNsgInput(cloned.nsg_ids.join(', '));
         await onRefreshConfig();
         onToast('success', `新方案「${res.preset.name}」已创建`);
       } else {
         const res = await api.updatePreset(draft.id, payload);
-        setDraft(clonePreset(res.preset));
+        const cloned = clonePreset(res.preset);
+        setDraft(cloned);
+        setNsgInput(cloned.nsg_ids.join(', '));
         await onRefreshConfig();
         onToast(
           'success',
@@ -470,6 +537,7 @@ export function PresetsPage({
     if (isCreatingNew) {
       const empty = createEmptyPreset(defaultRegion);
       setDraft(empty);
+      setNsgInput('');
       setCustomRegionMode(
         !COMMON_OCI_REGIONS.some((r) => r.code === empty.region)
       );
@@ -478,7 +546,9 @@ export function PresetsPage({
     }
     const orig = presets.find((p) => p.id === selectedId);
     if (orig) {
-      setDraft(clonePreset(orig));
+      const cloned = clonePreset(orig);
+      setDraft(cloned);
+      setNsgInput(cloned.nsg_ids.join(', '));
       setCustomRegionMode(
         Boolean(orig.region) &&
           !COMMON_OCI_REGIONS.some((r) => r.code === orig.region)
@@ -575,6 +645,24 @@ export function PresetsPage({
   const isEditingActive =
     !isCreatingNew && Boolean(selectedPreset && selectedPreset.id === activePresetId);
   const isCurrentBusy = Boolean(selectedPreset && busyId === selectedPreset.id);
+
+  const activeAdvancedCount = useMemo(() => {
+    let count = 0;
+    if (draft.cloud_init_script.trim()) count += 1;
+    if (draft.private_ip.trim()) count += 1;
+    if (draft.hostname_label.trim()) count += 1;
+    if ((draft.nsg_ids ?? []).length > 0) count += 1;
+    if (draft.is_pv_encryption_in_transit_enabled) count += 1;
+    if (draft.disable_legacy_imds) count += 1;
+    return count;
+  }, [
+    draft.cloud_init_script,
+    draft.private_ip,
+    draft.hostname_label,
+    draft.nsg_ids,
+    draft.is_pv_encryption_in_transit_enabled,
+    draft.disable_legacy_imds,
+  ]);
 
   return (
     <div className="space-y-5">
@@ -880,7 +968,7 @@ export function PresetsPage({
         </div>
 
         {/* Fine-grained Spec Inputs */}
-        <div className="glass-inset grid grid-cols-1 gap-4 p-4 sm:grid-cols-2 lg:grid-cols-5">
+        <div className="glass-inset grid grid-cols-1 gap-4 p-4 sm:grid-cols-2 lg:grid-cols-4">
           <div className="sm:col-span-2">
             <label className="label-base">实例 Shape</label>
             <input
@@ -922,7 +1010,7 @@ export function PresetsPage({
             />
           </div>
 
-          <div>
+          <div className="lg:col-span-2">
             <label className="label-base">引导卷 (GB)</label>
             <input
               type="number"
@@ -939,32 +1027,83 @@ export function PresetsPage({
               className="input-base font-mono text-xs"
             />
           </div>
+
+          <div className="lg:col-span-2">
+            <label className="label-base">引导卷性能 (VPU/GB)</label>
+            <select
+              value={draft.boot_volume_vpus_per_gb || 10}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  boot_volume_vpus_per_gb: Number(e.target.value),
+                })
+              }
+              className="input-base text-xs"
+            >
+              {VPU_OPTIONS.map((opt) => (
+                <option
+                  key={opt.value}
+                  value={opt.value}
+                  className={OPTION_CLASS}
+                >
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
 
-        {/* Assign Public IPv4 Toggle */}
-        <div className="glass-inset mt-3.5 flex items-center justify-between gap-4 px-4 py-3">
-          <div className="text-xs font-medium text-slate-800 dark:text-slate-100">
-            自动分配公网 IPv4
-          </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={draft.assign_public_ip}
-            onClick={() =>
-              setDraft({ ...draft, assign_public_ip: !draft.assign_public_ip })
-            }
-            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 ${
-              draft.assign_public_ip
-                ? 'border-indigo-500 bg-indigo-500'
-                : 'border-slate-300 bg-slate-200 dark:border-white/15 dark:bg-white/10'
-            }`}
-          >
-            <span
-              className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform duration-200 ${
-                draft.assign_public_ip ? 'translate-x-5' : 'translate-x-1'
+        {/* Assign Public IPv4 & IPv6 Switches */}
+        <div className="mt-3.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="glass-inset flex items-center justify-between gap-4 px-4 py-3">
+            <div className="text-xs font-medium text-slate-800 dark:text-slate-100">
+              自动分配公网 IPv4
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={draft.assign_public_ip}
+              onClick={() =>
+                setDraft({ ...draft, assign_public_ip: !draft.assign_public_ip })
+              }
+              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 ${
+                draft.assign_public_ip
+                  ? 'border-indigo-500 bg-indigo-500'
+                  : 'border-slate-300 bg-slate-200 dark:border-white/15 dark:bg-white/10'
               }`}
-            />
-          </button>
+            >
+              <span
+                className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform duration-200 ${
+                  draft.assign_public_ip ? 'translate-x-5' : 'translate-x-1'
+                }`}
+              />
+            </button>
+          </div>
+
+          <div className="glass-inset flex items-center justify-between gap-4 px-4 py-3">
+            <div className="text-xs font-medium text-slate-800 dark:text-slate-100">
+              自动分配 IPv6
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={draft.assign_ipv6_ip}
+              onClick={() =>
+                setDraft({ ...draft, assign_ipv6_ip: !draft.assign_ipv6_ip })
+              }
+              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 ${
+                draft.assign_ipv6_ip
+                  ? 'border-indigo-500 bg-indigo-500'
+                  : 'border-slate-300 bg-slate-200 dark:border-white/15 dark:bg-white/10'
+              }`}
+            >
+              <span
+                className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform duration-200 ${
+                  draft.assign_ipv6_ip ? 'translate-x-5' : 'translate-x-1'
+                }`}
+              />
+            </button>
+          </div>
         </div>
       </section>
 
@@ -1228,7 +1367,7 @@ export function PresetsPage({
             <div className="glass-inset flex flex-col justify-between p-4">
               <div>
                 <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <Network className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
                     <label className="text-xs font-medium text-slate-700 dark:text-slate-200">
                       子网 (Subnet)
@@ -1246,6 +1385,19 @@ export function PresetsPage({
                           : '公有子网 · 公网可用'}
                       </span>
                     )}
+                    {selectedSubnetObj?.supports_ipv6 && (
+                      <span className="inline-flex items-center rounded-full border border-indigo-400/40 bg-indigo-500/[0.12] px-2 py-0.5 text-[10px] font-medium text-indigo-700 dark:border-indigo-400/35 dark:bg-indigo-500/15 dark:text-indigo-300">
+                        支持 IPv6
+                      </span>
+                    )}
+                    {draft.assign_ipv6_ip &&
+                      selectedSubnetObj &&
+                      !selectedSubnetObj.supports_ipv6 && (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/50 bg-amber-500/[0.12] px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:border-amber-400/35 dark:bg-amber-500/15 dark:text-amber-300">
+                          <AlertTriangle className="h-2.5 w-2.5" />
+                          子网未启用 IPv6
+                        </span>
+                      )}
                   </div>
 
                   {hasSubnets && (
@@ -1288,6 +1440,7 @@ export function PresetsPage({
                       >
                         {subnet.display_name} ({subnet.cidr_block}) —{' '}
                         {subnet.prohibit_public_ip ? '[仅内网]' : '[公网可用]'}
+                        {subnet.supports_ipv6 ? ' [IPv6]' : ''}
                       </option>
                     ))}
                     {draft.subnet_id &&
@@ -1538,6 +1691,164 @@ export function PresetsPage({
             </div>
           )}
         </div>
+      </section>
+
+      {/* Section 4.5: Collapsible Advanced Boot Options */}
+      <section className="glass-card p-5">
+        <button
+          type="button"
+          onClick={() => setAdvancedOpen((v) => !v)}
+          aria-expanded={advancedOpen}
+          className="flex w-full items-center justify-between gap-3 text-left focus:outline-none"
+        >
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-slate-200/80 bg-white/80 text-indigo-600 shadow-sm dark:border-white/[0.1] dark:bg-white/[0.07] dark:text-indigo-300">
+              <Settings2 className="h-4 w-4" />
+            </div>
+            <div className="flex items-center gap-2">
+              <h3 className="text-sm font-semibold text-slate-800 dark:text-slate-100">
+                高级开机选项
+              </h3>
+              {activeAdvancedCount > 0 && (
+                <span className="inline-flex items-center rounded-full border border-indigo-400/40 bg-indigo-500/[0.12] px-2 py-0.5 font-mono text-[10px] font-medium text-indigo-700 dark:border-indigo-400/35 dark:bg-indigo-500/20 dark:text-indigo-200">
+                  {activeAdvancedCount} 项已启用
+                </span>
+              )}
+            </div>
+          </div>
+
+          <ChevronDown
+            className={`h-4 w-4 shrink-0 text-slate-400 transition-transform duration-200 dark:text-slate-500 ${
+              advancedOpen ? 'rotate-180' : ''
+            }`}
+          />
+        </button>
+
+        {advancedOpen && (
+          <div className="mt-4 space-y-4">
+            <div className="glass-inset p-4">
+              <label className="label-base">Cloud-Init 初始化脚本</label>
+              <textarea
+                value={draft.cloud_init_script}
+                onChange={(e) =>
+                  setDraft({ ...draft, cloud_init_script: e.target.value })
+                }
+                rows={4}
+                placeholder="#!/bin/bash 或 #cloud-config（自动 Base64 编码）"
+                className="input-base font-mono text-xs"
+              />
+            </div>
+
+            <div className="glass-inset grid grid-cols-1 gap-4 p-4 sm:grid-cols-2">
+              <div>
+                <label className="label-base">自定义内网 IPv4</label>
+                <input
+                  type="text"
+                  value={draft.private_ip}
+                  onChange={(e) =>
+                    setDraft({ ...draft, private_ip: e.target.value })
+                  }
+                  placeholder="留空自动分配"
+                  className="input-base font-mono text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="label-base">主机名标签 (Hostname)</label>
+                <input
+                  type="text"
+                  value={draft.hostname_label}
+                  onChange={(e) =>
+                    setDraft({ ...draft, hostname_label: e.target.value })
+                  }
+                  placeholder="留空自动生成"
+                  className="input-base font-mono text-xs"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="label-base">网络安全组 NSG OCID</label>
+                <input
+                  type="text"
+                  value={nsgInput}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setNsgInput(raw);
+                    setDraft((prev) => ({
+                      ...prev,
+                      nsg_ids: parseNsgIds(raw),
+                    }));
+                  }}
+                  placeholder="ocid1.networksecuritygroup...（多个逗号分隔，可选）"
+                  className="input-base font-mono text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="glass-inset flex items-center justify-between gap-4 px-4 py-3">
+                <div className="text-xs font-medium text-slate-800 dark:text-slate-100">
+                  引导卷传输中加密
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={draft.is_pv_encryption_in_transit_enabled}
+                  onClick={() =>
+                    setDraft({
+                      ...draft,
+                      is_pv_encryption_in_transit_enabled:
+                        !draft.is_pv_encryption_in_transit_enabled,
+                    })
+                  }
+                  className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 ${
+                    draft.is_pv_encryption_in_transit_enabled
+                      ? 'border-indigo-500 bg-indigo-500'
+                      : 'border-slate-300 bg-slate-200 dark:border-white/15 dark:bg-white/10'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform duration-200 ${
+                      draft.is_pv_encryption_in_transit_enabled
+                        ? 'translate-x-5'
+                        : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="glass-inset flex items-center justify-between gap-4 px-4 py-3">
+                <div className="text-xs font-medium text-slate-800 dark:text-slate-100">
+                  仅启用 IMDSv2
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={draft.disable_legacy_imds}
+                  onClick={() =>
+                    setDraft({
+                      ...draft,
+                      disable_legacy_imds: !draft.disable_legacy_imds,
+                    })
+                  }
+                  className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 ${
+                    draft.disable_legacy_imds
+                      ? 'border-indigo-500 bg-indigo-500'
+                      : 'border-slate-300 bg-slate-200 dark:border-white/15 dark:bg-white/10'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform duration-200 ${
+                      draft.disable_legacy_imds
+                        ? 'translate-x-5'
+                        : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Section 5: Retry Strategy Presets + Detailed Numeric Inputs */}

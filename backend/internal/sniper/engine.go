@@ -91,7 +91,7 @@ type ConfigProvider interface {
 type CloudClient interface {
 	FindAliveInstance(ctx context.Context, compartmentID, displayName string) (*config.SniperResult, error)
 	LaunchInstance(ctx context.Context, preset config.Preset, ad string) (*config.SniperResult, error)
-	WaitForInstanceIP(ctx context.Context, instanceID string, timeout time.Duration) (lifecycleState, publicIP, privateIP string, err error)
+	WaitForInstanceIP(ctx context.Context, instanceID string, timeout time.Duration) (lifecycleState, publicIP, privateIP, ipv6 string, err error)
 }
 
 // CloudClientFactory builds a CloudClient for a given OCI config and region override.
@@ -937,26 +937,36 @@ func (e *Engine) completeAliveSuccess(
 	st := cloneStatus(e.status)
 	e.mu.Unlock()
 
-	e.logSuccess("检测到目标实例已存在 (名称: %s, ID: %s, 状态: %s, 公网IP: %s)，停止抢机",
-		res.DisplayName, res.InstanceID, res.LifecycleState, fallbackDash(res.PublicIP))
+	if res.IPv6Address != "" {
+		e.logSuccess("检测到目标实例已存在 (名称: %s, ID: %s, 状态: %s, 公网IP: %s, IPv6: %s)，停止抢机",
+			res.DisplayName, res.InstanceID, res.LifecycleState, fallbackDash(res.PublicIP), res.IPv6Address)
+	} else {
+		e.logSuccess("检测到目标实例已存在 (名称: %s, ID: %s, 状态: %s, 公网IP: %s)，停止抢机",
+			res.DisplayName, res.InstanceID, res.LifecycleState, fallbackDash(res.PublicIP))
+	}
 	e.broadcastStatus(st)
 
+	aliveFields := [][2]string{
+		{"方案", preset.Name},
+		{"实例名称", res.DisplayName},
+		{"实例 ID", res.InstanceID},
+		{"状态", fallbackDash(res.LifecycleState)},
+		{"区域", fallbackDash(res.Region)},
+		{"可用区", fallbackDash(res.AvailabilityDomain)},
+		{"规格", formatSpecs(res)},
+		{"公网 IP", fallbackDash(res.PublicIP)},
+		{"私网 IP", fallbackDash(res.PrivateIP)},
+	}
+	if res.IPv6Address != "" {
+		aliveFields = append(aliveFields, [2]string{"IPv6 地址", res.IPv6Address})
+	}
+	aliveFields = append(aliveFields, [2]string{"耗时", formatDurationCN(e.nowFunc().Sub(startedAt))})
+
 	e.sendNotify(NotifySuccess, NotifyMessage{
-		Event: NotifySuccess,
-		Title: "实例已存在，停止抢机",
-		Body:  fmt.Sprintf("方案 [%s] 检测到已有存活实例，已自动停止抢机任务。", preset.Name),
-		Fields: [][2]string{
-			{"方案", preset.Name},
-			{"实例名称", res.DisplayName},
-			{"实例 ID", res.InstanceID},
-			{"状态", fallbackDash(res.LifecycleState)},
-			{"区域", fallbackDash(res.Region)},
-			{"可用区", fallbackDash(res.AvailabilityDomain)},
-			{"规格", formatSpecs(res)},
-			{"公网 IP", fallbackDash(res.PublicIP)},
-			{"私网 IP", fallbackDash(res.PrivateIP)},
-			{"耗时", formatDurationCN(e.nowFunc().Sub(startedAt))},
-		},
+		Event:  NotifySuccess,
+		Title:  "实例已存在，停止抢机",
+		Body:   fmt.Sprintf("方案 [%s] 检测到已有存活实例，已自动停止抢机任务。", preset.Name),
+		Fields: aliveFields,
 	})
 
 	return st
@@ -1006,9 +1016,9 @@ func (e *Engine) completeLaunchSuccess(
 	e.logSuccess("抢机成功！实例已创建 (ID: %s, AD: %s)，正在等待分配 IP...", res.InstanceID, res.AvailabilityDomain)
 	e.broadcastStatus(st)
 
-	// Wait for public/private IP assignment; failure here does not revert StateSucceeded.
+	// Wait for public/private/IPv6 assignment; failure here does not revert StateSucceeded.
 	if res.InstanceID != "" {
-		lifecycle, pubIP, privIP, err := client.WaitForInstanceIP(ctx, res.InstanceID, e.ipWaitTimeout)
+		lifecycle, pubIP, privIP, ipv6, err := client.WaitForInstanceIP(ctx, res.InstanceID, e.ipWaitTimeout)
 		if err != nil {
 			e.logWarn("实例创建成功，但获取 IP 超时或失败 (%v)，请前往 OCI 控制台查看", err)
 		} else {
@@ -1021,8 +1031,16 @@ func (e *Engine) completeLaunchSuccess(
 			if privIP != "" {
 				res.PrivateIP = privIP
 			}
-			e.logSuccess("实例信息已更新: 状态 [%s], 公网 IP [%s], 私网 IP [%s]",
-				fallbackDash(res.LifecycleState), fallbackDash(res.PublicIP), fallbackDash(res.PrivateIP))
+			if ipv6 != "" {
+				res.IPv6Address = ipv6
+			}
+			if res.IPv6Address != "" {
+				e.logSuccess("实例信息已更新: 状态 [%s], 公网 IP [%s], 私网 IP [%s], IPv6 [%s]",
+					fallbackDash(res.LifecycleState), fallbackDash(res.PublicIP), fallbackDash(res.PrivateIP), res.IPv6Address)
+			} else {
+				e.logSuccess("实例信息已更新: 状态 [%s], 公网 IP [%s], 私网 IP [%s]",
+					fallbackDash(res.LifecycleState), fallbackDash(res.PublicIP), fallbackDash(res.PrivateIP))
+			}
 		}
 	}
 
@@ -1035,23 +1053,30 @@ func (e *Engine) completeLaunchSuccess(
 	e.broadcastStatus(st)
 
 	elapsed := e.nowFunc().Sub(startedAt)
+	launchFields := [][2]string{
+		{"方案", preset.Name},
+		{"实例名称", res.DisplayName},
+		{"实例 ID", res.InstanceID},
+		{"状态", fallbackDash(res.LifecycleState)},
+		{"区域", fallbackDash(res.Region)},
+		{"可用区", fallbackDash(res.AvailabilityDomain)},
+		{"规格", formatSpecs(res)},
+		{"公网 IP", fallbackDash(res.PublicIP)},
+		{"私网 IP", fallbackDash(res.PrivateIP)},
+	}
+	if res.IPv6Address != "" {
+		launchFields = append(launchFields, [2]string{"IPv6 地址", res.IPv6Address})
+	}
+	launchFields = append(launchFields,
+		[2]string{"尝试次数", fmt.Sprintf("%d", st.Attempts)},
+		[2]string{"总耗时", formatDurationCN(elapsed)},
+	)
+
 	e.sendNotify(NotifySuccess, NotifyMessage{
-		Event: NotifySuccess,
-		Title: "OCI ARM 实例抢机成功",
-		Body:  fmt.Sprintf("方案 [%s] 已成功创建实例！", preset.Name),
-		Fields: [][2]string{
-			{"方案", preset.Name},
-			{"实例名称", res.DisplayName},
-			{"实例 ID", res.InstanceID},
-			{"状态", fallbackDash(res.LifecycleState)},
-			{"区域", fallbackDash(res.Region)},
-			{"可用区", fallbackDash(res.AvailabilityDomain)},
-			{"规格", formatSpecs(res)},
-			{"公网 IP", fallbackDash(res.PublicIP)},
-			{"私网 IP", fallbackDash(res.PrivateIP)},
-			{"尝试次数", fmt.Sprintf("%d", st.Attempts)},
-			{"总耗时", formatDurationCN(elapsed)},
-		},
+		Event:  NotifySuccess,
+		Title:  "OCI ARM 实例抢机成功",
+		Body:   fmt.Sprintf("方案 [%s] 已成功创建实例！", preset.Name),
+		Fields: launchFields,
 	})
 
 	return st
