@@ -101,11 +101,6 @@
     @apply bg-white text-slate-900 shadow-[0_4px_14px_-4px_rgba(30,41,82,0.14),inset_0_1px_0_rgba(255,255,255,0.95)] dark:bg-white/[0.14] dark:text-white dark:shadow-[0_4px_14px_-4px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.16)];
   }
 
-  /* Floating Bottom Liquid Glass Dock */
-  .glass-dock {
-    @apply flex items-center gap-1 rounded-full border border-white/90 bg-white/[0.78] px-2.5 py-2 backdrop-blur-2xl shadow-dock dark:border-white/[0.15] dark:bg-slate-900/[0.72] dark:shadow-dock-dark;
-  }
-
   /* Liquid Glass Inputs & Labels */
   .input-base {
     @apply w-full rounded-xl border border-slate-200/90 bg-white/85 px-3.5 py-2 text-sm text-slate-800 placeholder-slate-400 shadow-[inset_0_1px_2px_rgba(15,23,42,0.03)] transition-all focus:border-indigo-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 disabled:cursor-not-allowed disabled:opacity-50 dark:border-white/[0.11] dark:bg-slate-950/55 dark:text-slate-100 dark:placeholder-slate-500 dark:focus:border-indigo-400/80 dark:focus:bg-slate-950/80 dark:focus:ring-indigo-400/25;

@@ -53,22 +53,15 @@ import { formatCountdownMs, formatElapsedFromIso } from './utils/format';
 export type TabKey = 'dashboard' | 'presets' | 'account' | 'notify';
 type BusyAction = 'start' | 'stop' | 'probe' | 'preflight' | null;
 
-const SEGMENT_TABS: Array<{ key: TabKey; label: string }> = [
-  { key: 'dashboard', label: '概览' },
-  { key: 'presets', label: '预选配置' },
-  { key: 'account', label: 'OCI 凭据' },
-  { key: 'notify', label: '通知中心' },
-];
-
-const DOCK_ITEMS: Array<{
+const SEGMENT_TABS: Array<{
   key: TabKey;
   label: string;
   icon: typeof LayoutGrid;
 }> = [
   { key: 'dashboard', label: '概览', icon: LayoutGrid },
-  { key: 'presets', label: '方案', icon: Sliders },
-  { key: 'account', label: '凭据', icon: Shield },
-  { key: 'notify', label: '通知', icon: Bell },
+  { key: 'presets', label: '预选配置', icon: Sliders },
+  { key: 'account', label: 'OCI 凭据', icon: Shield },
+  { key: 'notify', label: '通知中心', icon: Bell },
 ];
 
 const INITIAL_SNIPER_STATUS: SniperStatus = {
@@ -704,8 +697,27 @@ export default function App() {
   const wecomEnabled = Boolean(config?.notify.wecom.enabled);
   const assignPublicIp = Boolean(activePreset?.assign_public_ip);
 
+  const pipelineHeadline =
+    status.state === 'succeeded' || status.result
+      ? status.result?.public_ip
+        ? `实例已就绪 · ${status.result.public_ip}`
+        : '实例创建成功'
+      : status.state === 'running'
+        ? '自动探测运行中'
+        : status.state === 'cooling_429'
+          ? '触发限流 · 冷却退避中'
+          : status.state === 'stopped_error'
+            ? '任务已异常止损'
+            : status.state === 'stopped_timeout'
+              ? '已达定时上限'
+              : ociReady && presetReady
+                ? '配置完备 · 随时开抢'
+                : !ociReady
+                  ? '待配置 OCI 凭据'
+                  : '待完善方案网络与镜像';
+
   return (
-    <div className="aurora-canvas pb-28 text-slate-800 dark:text-slate-100">
+    <div className="aurora-canvas pb-12 text-slate-800 dark:text-slate-100">
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       <ChangePasswordModal
         open={passwordModalOpen}
@@ -997,7 +1009,7 @@ export default function App() {
 
                   <div className="mt-3">
                     <div className="truncate text-xl font-bold tracking-tight text-slate-900 dark:text-white">
-                      {activePreset?.name || 'OCI ARM 抢机引擎'}
+                      {pipelineHeadline}
                     </div>
                     <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                       已运行 <span className="font-mono">{elapsedText}</span> ·
@@ -1218,6 +1230,7 @@ export default function App() {
           {/* Full-Width Frosted Segmented Tab Bar */}
           <div role="tablist" aria-label="功能分区" className="glass-segment-track">
             {SEGMENT_TABS.map((tab) => {
+              const Icon = tab.icon;
               const active = activeTab === tab.key;
               return (
                 <button
@@ -1226,11 +1239,18 @@ export default function App() {
                   role="tab"
                   aria-selected={active}
                   onClick={() => setActiveTab(tab.key)}
-                  className={`glass-segment-btn ${
+                  className={`glass-segment-btn inline-flex items-center justify-center gap-1.5 ${
                     active ? 'glass-segment-btn-active' : ''
                   }`}
                 >
-                  {tab.label}
+                  <Icon
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      active
+                        ? 'text-indigo-600 dark:text-indigo-300'
+                        : 'opacity-70'
+                    }`}
+                  />
+                  <span>{tab.label}</span>
                 </button>
               );
             })}
@@ -1278,36 +1298,6 @@ export default function App() {
           </div>
         </main>
       </div>
-
-      {/* Bottom Floating Liquid Glass Dock */}
-      <nav
-        aria-label="底部快捷导航"
-        className="fixed bottom-5 left-1/2 z-40 -translate-x-1/2"
-      >
-        <div className="glass-dock">
-          {DOCK_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.key;
-            return (
-              <button
-                key={item.key}
-                type="button"
-                onClick={() => setActiveTab(item.key)}
-                className={`flex flex-col items-center justify-center gap-0.5 rounded-full px-4 py-1.5 transition-all duration-200 ${
-                  active
-                    ? 'bg-indigo-500/[0.12] text-indigo-600 dark:bg-indigo-400/20 dark:text-indigo-200'
-                    : 'text-slate-600 hover:bg-slate-900/[0.04] hover:text-slate-900 dark:text-slate-400 dark:hover:bg-white/[0.06] dark:hover:text-slate-100'
-                }`}
-              >
-                <Icon className="h-4 w-4" />
-                <span className="text-[11px] font-medium leading-tight">
-                  {item.label}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </nav>
     </div>
   );
 }
