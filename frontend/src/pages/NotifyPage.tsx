@@ -226,11 +226,8 @@ export function NotifyPage({
             </div>
             <div>
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                全局事件推送策略
+                推送事件
               </h2>
-              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                控制抢机成功、异常止损、超时结束与定时心跳的推送开关
-              </p>
             </div>
           </div>
 
@@ -269,13 +266,8 @@ export function NotifyPage({
             onClick={() => setOnSuccess((v) => !v)}
             className="glass-inset flex cursor-pointer items-center justify-between gap-3 p-4 transition-all hover:border-slate-300/90 dark:hover:border-white/15"
           >
-            <div>
-              <div className="text-xs font-semibold text-slate-800 dark:text-slate-100">
-                抢机成功通知
-              </div>
-              <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                推送实例 IP 与规格
-              </div>
+            <div className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+              抢机成功
             </div>
             <GlassSwitch
               checked={onSuccess}
@@ -289,13 +281,8 @@ export function NotifyPage({
             onClick={() => setOnFatalError((v) => !v)}
             className="glass-inset flex cursor-pointer items-center justify-between gap-3 p-4 transition-all hover:border-slate-300/90 dark:hover:border-white/15"
           >
-            <div>
-              <div className="text-xs font-semibold text-slate-800 dark:text-slate-100">
-                致命错误止损
-              </div>
-              <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                鉴权/配额异常停止时提醒
-              </div>
+            <div className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+              致命错误止损
             </div>
             <GlassSwitch
               checked={onFatalError}
@@ -309,13 +296,8 @@ export function NotifyPage({
             onClick={() => setOnTimeout((v) => !v)}
             className="glass-inset flex cursor-pointer items-center justify-between gap-3 p-4 transition-all hover:border-slate-300/90 dark:hover:border-white/15"
           >
-            <div>
-              <div className="text-xs font-semibold text-slate-800 dark:text-slate-100">
-                超时结束通知
-              </div>
-              <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                达到最大运行时长后通知
-              </div>
+            <div className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+              超时结束
             </div>
             <GlassSwitch
               checked={onTimeout}
@@ -326,15 +308,10 @@ export function NotifyPage({
           </div>
 
           <div className="glass-inset flex items-center justify-between gap-3 p-4">
-            <div>
               <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
                 <Clock className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
-                心跳间隔（小时）
+                心跳 (h · 0 关)
               </div>
-              <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                0 表示关闭心跳播报
-              </div>
-            </div>
             <input
               type="number"
               min={0}
@@ -431,9 +408,6 @@ export function NotifyPage({
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                   Telegram Bot
                 </h3>
-                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                  支持自建反代 API Base 与 HTTP/SOCKS5 代理
-                </p>
               </div>
             </div>
 
@@ -551,11 +525,8 @@ export function NotifyPage({
               </div>
               <div>
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  企业微信 (WeCom)
+                  企业微信
                 </h3>
-                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                  支持群机器人 Webhook 与自建应用消息推送
-                </p>
               </div>
             </div>
 
@@ -650,10 +621,6 @@ export function NotifyPage({
                   className="input-base font-mono text-xs"
                   autoComplete="new-password"
                 />
-              </div>
-
-              <div className="glass-inset p-4 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                在企业微信群聊中点击「添加群机器人」获取完整 Webhook 地址。无需配置企业 ID 或应用密钥，开箱即用。
               </div>
             </div>
           ) : (

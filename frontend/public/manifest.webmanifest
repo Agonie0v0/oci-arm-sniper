@@ -1,7 +1,7 @@
 {
   "name": "OCI ARM Sniper",
   "short_name": "OCI Sniper",
-  "description": "Oracle Cloud Infrastructure (OCI) ARM 实例自动抢购与液态玻璃控制台",
+  "description": "OCI ARM 实例自动抢购与管理",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#eef2f9",

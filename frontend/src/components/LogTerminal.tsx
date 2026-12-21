@@ -203,11 +203,7 @@ export function LogTerminal({
         {filteredLogs.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-slate-400 dark:text-slate-500">
             <Terminal className="h-8 w-8 opacity-40" />
-            <p>
-              {logs.length === 0
-                ? '暂无运行日志，点击「开始抢机」或「立即探测」查看实时输出'
-                : '没有符合当前筛选条件的日志'}
-            </p>
+            <p>{logs.length === 0 ? '暂无日志' : '无匹配日志'}</p>
           </div>
         ) : (
           <div className="space-y-1">

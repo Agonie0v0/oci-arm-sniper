@@ -208,42 +208,42 @@ function getSummaryMeta(state: SniperState): {
     case 'running':
       return {
         title: '抢机进行中',
-        desc: '按随机抖动间隔轮询可用域，遇到容量不足将自动继续探测。',
+        desc: '按随机间隔自动轮询中',
         icon: Radar,
         iconClass: 'text-indigo-600 dark:text-indigo-300',
       };
     case 'cooling_429':
       return {
-        title: '限流指数退避中',
-        desc: '触发 OCI 429 频率限制，引擎将在退避倒计时结束后自动恢复。',
+        title: '限流退避中',
+        desc: '429 冷却后自动恢复',
         icon: Clock,
         iconClass: 'text-amber-600 dark:text-amber-300',
       };
     case 'succeeded':
       return {
         title: '实例已就绪',
-        desc: '目标 ARM 实例已成功创建，可在下方概览面板复制公网 IP 信息。',
+        desc: '可在下方复制公网 IP',
         icon: CheckCircle2,
         iconClass: 'text-emerald-600 dark:text-emerald-300',
       };
     case 'stopped_error':
       return {
-        title: '异常自动止损',
-        desc: '探测过程中遇到不可恢复错误已停止，请检查日志或凭据配置。',
+        title: '已异常止损',
+        desc: '请查看日志与凭据',
         icon: AlertTriangle,
         iconClass: 'text-rose-600 dark:text-rose-300',
       };
     case 'stopped_timeout':
       return {
-        title: '超时自动结束',
-        desc: '已达到当前方案设定的最大运行时长，可调整参数后再次启动。',
+        title: '已超时停止',
+        desc: '已达方案最大时长',
         icon: Clock,
         iconClass: 'text-orange-600 dark:text-orange-300',
       };
     default:
       return {
         title: '空闲待命',
-        desc: '引擎处于就绪状态，点击上方按钮即可启动持续抢机或单次探测。',
+        desc: '等待启动',
         icon: Cpu,
         iconClass: 'text-slate-700 dark:text-slate-200',
       };
@@ -876,27 +876,25 @@ export default function App() {
                         {preset.region || 'ap-tokyo-1'} · {preset.ocpus}C{' '}
                         {preset.memory_in_gbs}G
                       </div>
-                      <div className="mt-1 flex items-center gap-1.5 text-[11px]">
-                        {isActivating ? (
-                          <>
-                            <Loader2 className="h-3 w-3 animate-spin text-indigo-500 dark:text-indigo-300" />
-                            <span className="text-indigo-600 dark:text-indigo-300">
-                              切换中...
-                            </span>
-                          </>
-                        ) : isActive ? (
-                          <>
-                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400" />
-                            <span className="font-medium text-emerald-700 dark:text-emerald-300">
-                              当前激活
-                            </span>
-                          </>
-                        ) : (
-                          <span className="text-slate-400 dark:text-slate-500">
-                            点击激活方案
-                          </span>
-                        )}
-                      </div>
+                      {(isActivating || isActive) && (
+                        <div className="mt-1 flex items-center gap-1.5 text-[11px]">
+                          {isActivating ? (
+                            <>
+                              <Loader2 className="h-3 w-3 animate-spin text-indigo-500 dark:text-indigo-300" />
+                              <span className="text-indigo-600 dark:text-indigo-300">
+                                切换中...
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400" />
+                              <span className="font-medium text-emerald-700 dark:text-emerald-300">
+                                当前激活
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </button>
                 );
@@ -931,7 +929,7 @@ export default function App() {
                   <p className="truncate text-xs text-slate-500 dark:text-slate-400">
                     {activePreset
                       ? `${activePreset.region || config?.oci.region || '未设置区域'} · ${activePreset.shape || 'VM.Standard.A1.Flex'} · ${activePreset.display_name || '未命名实例'}`
-                      : '请在左侧选择已有方案，或点击「添加方案」创建配置'}
+                      : '请选择或新建方案'}
                   </p>
                 </div>
               </div>

@@ -816,11 +816,8 @@ export function PresetsPage({
             </div>
             <div>
               <h3 className="text-sm font-semibold text-slate-800 dark:text-slate-100">
-                计算规格与硬件预设
+                计算规格
               </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                一键套用常用永久免费配比，或下方自定义微调参数
-              </p>
             </div>
           </div>
 
@@ -946,13 +943,8 @@ export function PresetsPage({
 
         {/* Assign Public IPv4 Toggle */}
         <div className="glass-inset mt-3.5 flex items-center justify-between gap-4 px-4 py-3">
-          <div>
-            <div className="text-xs font-medium text-slate-800 dark:text-slate-100">
-              自动分配公网 IPv4 (Assign Public IP)
-            </div>
-            <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-              仅在公有 Subnet 下生效；若选择私有子网请关闭此项
-            </div>
+          <div className="text-xs font-medium text-slate-800 dark:text-slate-100">
+            自动分配公网 IPv4
           </div>
           <button
             type="button"
@@ -985,11 +977,8 @@ export function PresetsPage({
             </div>
             <div>
               <h3 className="text-sm font-semibold text-slate-800 dark:text-slate-100">
-                云端区域、网络与镜像资源
+                区域、网络与镜像
               </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                点击右侧按钮自动拉取当前 Region 下的 AD、FD、Subnet 与最新兼容镜像
-              </p>
             </div>
           </div>
 
@@ -1464,9 +1453,6 @@ export function PresetsPage({
               <h3 className="text-sm font-semibold text-slate-800 dark:text-slate-100">
                 SSH 登录公钥
               </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                实例创建成功后自动注入的 SSH 公钥，支持一键生成全新 Ed25519 密钥对
-              </p>
             </div>
           </div>
 
@@ -1502,7 +1488,7 @@ export function PresetsPage({
                 <div className="flex items-start gap-2 text-xs font-medium text-amber-800 dark:text-amber-200">
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
                   <span>
-                    Ed25519 私钥仅在本次生成时显示，服务端不会保存，请立即下载并妥善保管！
+                    私钥仅本次显示、服务端不保存，请立即下载
                   </span>
                 </div>
                 <button
@@ -1562,11 +1548,8 @@ export function PresetsPage({
           </div>
           <div>
             <h3 className="text-sm font-semibold text-slate-800 dark:text-slate-100">
-              重试节奏与限流保护策略
+              重试节奏
             </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              选择预设探测频率或精细调节 429 冷却与异常止损阈值
-            </p>
           </div>
         </div>
 
@@ -1757,16 +1740,11 @@ export function PresetsPage({
           />
           <span className="font-medium text-slate-700 dark:text-slate-200">
             {isCreatingNew
-              ? '正在编辑新建方案，点击右侧保存即可创建'
+              ? '新建草稿'
               : isDirty
-                ? '检测到未保存的参数改动'
-                : '当前方案参数与已保存配置一致'}
+                ? '有未保存改动'
+                : '已保存'}
           </span>
-          {isEditingActive && (
-            <span className="hidden rounded-full bg-indigo-500/10 px-2 py-0.5 text-[11px] text-indigo-600 sm:inline-block dark:bg-indigo-400/15 dark:text-indigo-300">
-              保存激活方案时将自动热重启运行中的任务
-            </span>
-          )}
         </div>
 
         <div className="flex items-center gap-2.5">

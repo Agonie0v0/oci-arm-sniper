@@ -294,14 +294,9 @@ export function AccountPage({
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-indigo-200/80 bg-indigo-50/90 text-indigo-600 dark:border-indigo-400/20 dark:bg-indigo-500/15 dark:text-indigo-300">
               <FileText className="h-4 w-4" />
             </div>
-            <div>
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                智能解析 OCI 配置文件 (~/.oci/config)
-              </h2>
-              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                粘贴控制台生成的配置文本，自动提取 User、Fingerprint、Tenancy 与 Region
-              </p>
-            </div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              解析 ~/.oci/config
+            </h2>
           </div>
 
           <button
@@ -339,14 +334,9 @@ export function AccountPage({
               <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-indigo-200/80 bg-indigo-50/90 text-indigo-600 dark:border-indigo-400/20 dark:bg-indigo-500/15 dark:text-indigo-300">
                 <ShieldCheck className="h-4 w-4" />
               </div>
-              <div>
-                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  OCI API 凭据参数
-                </h2>
-                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                  配置身份 OCID、公钥指纹与默认工作区域
-                </p>
-              </div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                OCI API 凭据
+              </h2>
             </div>
 
             <button
@@ -492,14 +482,9 @@ export function AccountPage({
                 <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-violet-200/80 bg-violet-50/90 text-violet-600 dark:border-violet-400/20 dark:bg-violet-500/15 dark:text-violet-300">
                   <KeyRound className="h-4 w-4" />
                 </div>
-                <div>
-                  <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    API 私钥 (.pem)
-                  </h2>
-                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                    支持本地文件导入或直接粘贴
-                  </p>
-                </div>
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  API 私钥 (.pem)
+                </h2>
               </div>
 
               {hasPrivateKey ? (
@@ -551,10 +536,7 @@ export function AccountPage({
             </div>
           </div>
 
-          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 pt-1">
-            <span className="text-[11px] text-slate-500 dark:text-slate-400">
-              私钥上传后将以 0600 权限落盘，不回显明文
-            </span>
+          <div className="mt-4 flex justify-end pt-1">
             <button
               type="button"
               onClick={handleUploadKey}
@@ -579,14 +561,9 @@ export function AccountPage({
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-indigo-200/80 bg-indigo-50/90 text-indigo-600 dark:border-indigo-400/20 dark:bg-indigo-500/15 dark:text-indigo-300">
               <Gauge className="h-4 w-4" />
             </div>
-            <div>
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                全局 OCI 访问频率保护
-              </h2>
-              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                统一约束所有 OCI 接口调用预算、请求错峰、资源缓存与 429 熔断冷却时长
-              </p>
-            </div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              全局 OCI 访问频率保护
+            </h2>
           </div>
 
           <button
@@ -606,7 +583,7 @@ export function AccountPage({
 
         <div className="glass-inset grid grid-cols-1 gap-4 p-4 sm:grid-cols-2 lg:grid-cols-3">
           <div>
-            <label className="label-base">每小时最大 OCI 请求数</label>
+            <label className="label-base">每小时请求上限（0 不限）</label>
             <input
               type="number"
               min={0}
@@ -621,13 +598,10 @@ export function AccountPage({
               }
               className="input-base font-mono text-xs"
             />
-            <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
-              覆盖下单、查实例、探测、预检等所有 OCI 接口；0 为不限
-            </p>
           </div>
 
           <div>
-            <label className="label-base">全局最小请求错峰间隔 (ms)</label>
+            <label className="label-base">请求错峰间隔 (ms)</label>
             <input
               type="number"
               min={500}
@@ -642,13 +616,10 @@ export function AccountPage({
               }
               className="input-base font-mono text-xs"
             />
-            <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-              范围 500~30000 ms，默认 1500 ms
-            </p>
           </div>
 
           <div>
-            <label className="label-base">云端资源缓存时长 (秒)</label>
+            <label className="label-base">资源探测缓存 (秒)</label>
             <input
               type="number"
               min={30}
@@ -663,13 +634,10 @@ export function AccountPage({
               }
               className="input-base font-mono text-xs"
             />
-            <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-              范围 30~86400 秒，默认 600 秒（10 分钟）
-            </p>
           </div>
 
           <div>
-            <label className="label-base">测试/预检冷却 (秒)</label>
+            <label className="label-base">测试 / 预检冷却 (秒)</label>
             <input
               type="number"
               min={5}
@@ -684,9 +652,6 @@ export function AccountPage({
               }
               className="input-base font-mono text-xs"
             />
-            <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-              范围 5~600 秒，默认 30 秒
-            </p>
           </div>
 
           <div>
@@ -705,13 +670,10 @@ export function AccountPage({
               }
               className="input-base font-mono text-xs"
             />
-            <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-              范围 10~3600 秒，默认 60 秒
-            </p>
           </div>
 
           <div>
-            <label className="label-base">全局 429 熔断冷却 (秒)</label>
+            <label className="label-base">全局 429 冷却 (秒)</label>
             <input
               type="number"
               min={60}
@@ -726,9 +688,6 @@ export function AccountPage({
               }
               className="input-base font-mono text-xs"
             />
-            <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-              范围 60~14400 秒，默认 900 秒（15 分钟）
-            </p>
           </div>
         </div>
       </div>
@@ -740,14 +699,9 @@ export function AccountPage({
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-emerald-200/80 bg-emerald-50/90 text-emerald-600 dark:border-emerald-400/20 dark:bg-emerald-500/15 dark:text-emerald-300">
               <Server className="h-4 w-4" />
             </div>
-            <div>
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                凭据连通性测试与现有实例列表
-              </h2>
-              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                验证当前已保存的 OCI 凭据与私钥是否能正常访问 Tenancy 并拉取实例列表
-              </p>
-            </div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              连通性测试与现有实例
+            </h2>
           </div>
 
           <button

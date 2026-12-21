@@ -635,13 +635,8 @@ export function DashboardPage({
                       </div>
                     </div>
                   ) : (
-                    <div className="py-3 text-center">
-                      <div className="text-sm font-medium text-slate-800 dark:text-slate-100">
-                        尚未选择目标抢机方案
-                      </div>
-                      <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                        请先创建并激活一套配置方案，完善区域、可用域、子网与镜像信息。
-                      </p>
+                    <div className="py-3 text-center text-xs text-slate-500 dark:text-slate-400">
+                      尚未选择目标方案
                     </div>
                   )}
                 </div>
@@ -709,13 +704,11 @@ export function DashboardPage({
                 <div className="mt-2 font-mono text-xl font-semibold tracking-tight text-slate-900 sm:text-2xl dark:text-white">
                   {elapsedDisplay}
                 </div>
-                <div className="mt-1 truncate text-[11px] text-slate-500 dark:text-slate-400">
-                  {nextCountdown
-                    ? `下次探测 ${nextCountdown}`
-                    : isRunning
-                      ? '实时计时中'
-                      : '当前未运行'}
-                </div>
+                {nextCountdown && (
+                  <div className="mt-1 truncate text-[11px] text-indigo-600 dark:text-indigo-300">
+                    下次 {nextCountdown}
+                  </div>
+                )}
               </div>
 
               {/* 2. Total Attempts */}
@@ -729,24 +722,18 @@ export function DashboardPage({
                 <div className="mt-2 font-mono text-xl font-semibold tracking-tight text-slate-900 sm:text-2xl dark:text-white">
                   {(status.attempts ?? 0).toLocaleString()}
                 </div>
-                <div className="mt-1 truncate text-[11px] text-slate-500 dark:text-slate-400">
-                  累计发起实例探测
-                </div>
               </div>
 
               {/* 3. Capacity Errors */}
               <div className="glass-inset p-3.5">
                 <div className="flex items-center justify-between gap-1">
                   <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                    容量不足次数
+                    容量不足
                   </span>
                   <ServerCrash className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" />
                 </div>
                 <div className="mt-2 font-mono text-xl font-semibold tracking-tight text-amber-600 sm:text-2xl dark:text-amber-300">
                   {(status.capacity_errors ?? 0).toLocaleString()}
-                </div>
-                <div className="mt-1 truncate text-[11px] text-slate-500 dark:text-slate-400">
-                  Out of host capacity
                 </div>
               </div>
 
@@ -754,7 +741,7 @@ export function DashboardPage({
               <div className="glass-inset p-3.5">
                 <div className="flex items-center justify-between gap-1">
                   <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                    429 冷却 / 网络异常
+                    429 冷却
                   </span>
                   <Gauge className="h-3.5 w-3.5 text-rose-500 dark:text-rose-400" />
                 </div>
@@ -762,12 +749,11 @@ export function DashboardPage({
                   <span className="font-mono text-xl font-semibold tracking-tight text-rose-600 sm:text-2xl dark:text-rose-300">
                     {(status.rate_limit_hits ?? 0).toLocaleString()}
                   </span>
-                  <span className="rounded-md border border-slate-200/80 bg-white/75 px-1.5 py-0.5 font-mono text-[11px] font-medium text-slate-600 dark:border-white/10 dark:bg-white/[0.06] dark:text-slate-300">
-                    网络 {(status.network_errors ?? 0).toLocaleString()}
-                  </span>
-                </div>
-                <div className="mt-1 truncate text-[11px] text-slate-500 dark:text-slate-400">
-                  API 限流退避与连接异常
+                  {(status.network_errors ?? 0) > 0 && (
+                    <span className="rounded-md border border-slate-200/80 bg-white/75 px-1.5 py-0.5 font-mono text-[11px] font-medium text-slate-600 dark:border-white/10 dark:bg-white/[0.06] dark:text-slate-300">
+                      网络 {(status.network_errors ?? 0).toLocaleString()}
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
@@ -825,17 +811,11 @@ export function DashboardPage({
             role="alert"
             className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-300/80 bg-rose-50/85 px-4 py-3 text-xs text-rose-900 shadow-sm backdrop-blur-md dark:border-rose-400/30 dark:bg-rose-500/[0.12] dark:text-rose-100"
           >
-            <div className="flex items-start gap-2.5">
-              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
-              <div className="leading-relaxed">
-                <span className="font-semibold text-rose-800 dark:text-rose-200">
-                  已触发 OCI 全局 429 熔断保护：
-                </span>
-                所有非必要探测与手动硬冲已暂停，避免账号触发持续限流。
-                <span className="ml-1.5 text-rose-700/80 dark:text-rose-300/80">
-                  预计解除时间 {formatDateTime(rateStatus?.global_429_until)}
-                </span>
-              </div>
+            <div className="flex items-center gap-2">
+              <ShieldAlert className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
+              <span className="font-medium text-rose-800 dark:text-rose-200">
+                429 全局冷却中 · 预计 {formatDateTime(rateStatus?.global_429_until)} 解除
+              </span>
             </div>
             <div className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-rose-300/80 bg-white/80 px-3 py-1 font-mono text-xs font-semibold text-rose-700 dark:border-rose-400/30 dark:bg-rose-950/50 dark:text-rose-200">
               <Clock className="h-3.5 w-3.5" />

@@ -103,19 +103,14 @@ export function AuthPage({
               </span>
             </div>
 
-            <div className="glass-pill mb-3 gap-1.5 px-3 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-              OCI ARM Sniper · 控制台
-            </div>
-
             <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white">
-              {initialized ? '登录 OCI Sniper' : '初始化管理员密码'}
+              {initialized ? 'OCI Sniper' : '设置管理员密码'}
             </h1>
-            <p className="mt-1.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-              {initialized
-                ? '请输入控制台管理员密码以管理抢机任务与云端配置'
-                : '首次启动请设置管理员访问密码（至少 6 位字符）'}
-            </p>
+            {!initialized && (
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                首次启动请设置访问密码（至少 6 位）
+              </p>
+            )}
           </div>
 
           {/* Auth Form */}
@@ -187,15 +182,9 @@ export function AuthPage({
               ) : (
                 <ArrowRight className="h-4 w-4" />
               )}
-              {initialized ? '登录控制台' : '完成初始化并进入'}
+              {initialized ? '登录' : '完成并进入'}
             </button>
           </form>
-
-          {/* Security Footer Note */}
-          <div className="mt-6 flex items-center justify-center gap-1.5 border-t border-slate-200/75 pt-4 text-center text-[11px] text-slate-500 dark:border-white/[0.08] dark:text-slate-400">
-            <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
-            <span>凭据与私钥均本地加密保存，请求经由会话 Cookie 鉴权</span>
-          </div>
         </div>
       </div>
     </div>
