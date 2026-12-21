@@ -1,0 +1,48 @@
+# Git & CI metadata
+.git
+.gitignore
+.github
+
+# Docs & Compose configs
+README.md
+assets
+docker-compose.yml
+docker-compose.dev.yml
+
+# Runtime data, secrets, and locks
+data
+backend/data
+*.pem
+*.key
+*.p12
+.env
+.env.*
+.oci_retry.lock
+
+# Logs
+*.log
+logs
+
+# Backend build artifacts
+backend/tmp
+backend/bin
+backend/.air.toml
+backend/oci-sniper
+oci-sniper
+*.exe
+*.test
+*.out
+
+# Frontend dependencies & build output
+frontend/node_modules
+frontend/dist
+frontend/.vite
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.idea
+.vscode
+*.swp
+*.swo
+*.tmp

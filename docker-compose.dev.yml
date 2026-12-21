@@ -1,0 +1,46 @@
+services:
+  backend:
+    image: golang:1.27-alpine
+    working_dir: /app/backend
+    command: >
+      sh -c "(command -v air >/dev/null 2>&1 || go install github.com/air-verse/air@latest)
+      && exec air -c .air.toml"
+    environment:
+      - CGO_ENABLED=0
+      - LISTEN_ADDR=0.0.0.0:8080
+      - DATA_DIR=/data
+      - STATIC_DIR=
+      - TZ=Asia/Shanghai
+      # - ADMIN_PASSWORD=dev-password
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./backend:/app/backend
+      - ./data:/data
+      - go-mod-cache:/go/pkg/mod
+      - go-build-cache:/root/.cache/go-build
+      - go-bin-cache:/go/bin
+
+  frontend:
+    image: node:22-alpine
+    working_dir: /app/frontend
+    command: >
+      sh -c "if [ ! -x node_modules/.bin/vite ]; then
+        if [ -f package-lock.json ]; then npm ci; else npm install; fi;
+      fi && exec npm run dev -- --host 0.0.0.0 --port 5173"
+    environment:
+      - VITE_API_TARGET=http://backend:8080
+      - CHOKIDAR_USEPOLLING=true
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./frontend:/app/frontend
+      - frontend-node-modules:/app/frontend/node_modules
+    depends_on:
+      - backend
+
+volumes:
+  go-mod-cache:
+  go-build-cache:
+  go-bin-cache:
+  frontend-node-modules:

@@ -1,0 +1,297 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Agonie0v0/oci-arm-sniper/backend/internal/auth"
+	"github.com/Agonie0v0/oci-arm-sniper/backend/internal/config"
+	"github.com/Agonie0v0/oci-arm-sniper/backend/internal/notify"
+	"github.com/Agonie0v0/oci-arm-sniper/backend/internal/oci"
+	"github.com/Agonie0v0/oci-arm-sniper/backend/internal/sniper"
+)
+
+type fakeOCIClient struct {
+	discoverRes *oci.DiscoverResult
+	testRes     *oci.TestConnectionResult
+	preflight   *oci.PreflightResult
+	alive       *oci.InstanceSummary
+	launchRes   *config.SniperResult
+	launchErr   error
+}
+
+func (f *fakeOCIClient) FindAliveInstance(_ context.Context, _, _ string) (*oci.InstanceSummary, error) {
+	return f.alive, nil
+}
+
+func (f *fakeOCIClient) LaunchInstance(_ context.Context, _ config.Preset, _ string) (*config.SniperResult, error) {
+	if f.launchErr != nil {
+		return nil, f.launchErr
+	}
+	return f.launchRes, nil
+}
+
+func (f *fakeOCIClient) WaitForInstanceIP(_ context.Context, _ string, _ time.Duration) (string, string, string, error) {
+	return "RUNNING", "203.0.113.10", "10.0.0.5", nil
+}
+
+func (f *fakeOCIClient) Preflight(_ context.Context, _ config.Preset) (*oci.PreflightResult, error) {
+	if f.preflight != nil {
+		return f.preflight, nil
+	}
+	return &oci.PreflightResult{
+		Passed: true,
+		Checks: []oci.PreflightCheck{{Name: "mock", Passed: true, Message: "ok"}},
+	}, nil
+}
+
+func (f *fakeOCIClient) TestConnection(_ context.Context) (*oci.TestConnectionResult, error) {
+	if f.testRes != nil {
+		return f.testRes, nil
+	}
+	return &oci.TestConnectionResult{TenancyName: "demo-tenancy", Region: "ap-tokyo-1"}, nil
+}
+
+func (f *fakeOCIClient) Discover(_ context.Context, region, _, _ string) (*oci.DiscoverResult, error) {
+	if f.discoverRes != nil {
+		return f.discoverRes, nil
+	}
+	return &oci.DiscoverResult{
+		Region:              region,
+		AvailabilityDomains: []string{"AbCd:AP-TOKYO-1-AD-1"},
+		FaultDomains:        []string{"FAULT-DOMAIN-1", "FAULT-DOMAIN-2", "FAULT-DOMAIN-3"},
+	}, nil
+}
+
+func newTestServer(t *testing.T, fakeOCI *fakeOCIClient) (*Server, *config.Store) {
+	t.Helper()
+	dir := t.TempDir()
+	store, err := config.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	authMgr, err := auth.NewManager(store, "")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	logs, err := sniper.NewLogHub(store.LogFilePath(), 100, 1024*1024, 1)
+	if err != nil {
+		t.Fatalf("NewLogHub: %v", err)
+	}
+	t.Cleanup(func() { _ = logs.Close() })
+
+	notifier := notify.NewManager()
+	ociFactory := func(_ config.OCIConfig, _ string) (oci.Client, error) {
+		return fakeOCI, nil
+	}
+	engine := sniper.NewEngine(
+		store,
+		logs,
+		NewSniperNotifierAdapter(notifier, logs),
+		NewSniperCloudFactory(ociFactory),
+	)
+
+	staticDir := filepath.Join(dir, "dist")
+	if err := os.MkdirAll(staticDir, 0o755); err != nil {
+		t.Fatalf("mkdir static: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(staticDir, "index.html"), []byte("<html>spa</html>"), 0o644); err != nil {
+		t.Fatalf("write index: %v", err)
+	}
+
+	srv := NewServer(Options{
+		Store:      store,
+		Auth:       authMgr,
+		Engine:     engine,
+		Logs:       logs,
+		Notifier:   notifier,
+		OCIFactory: ociFactory,
+		StaticDir:  staticDir,
+	})
+	return srv, store
+}
+
+func doReq(t *testing.T, h http.Handler, method, path string, body any, cookie *http.Cookie) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		if err := json.NewEncoder(&buf).Encode(body); err != nil {
+			t.Fatalf("encode body: %v", err)
+		}
+	}
+	req := httptest.NewRequest(method, path, &buf)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if cookie != nil {
+		req.AddCookie(cookie)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestAPIAuthAndProtectedLifecycle(t *testing.T) {
+	srv, _ := newTestServer(t, &fakeOCIClient{})
+
+	// 1. Health check is public
+	rec := doReq(t, srv, http.MethodGet, "/api/health", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("health status = %d", rec.Code)
+	}
+
+	// 2. Protected route rejects unauthenticated
+	rec = doReq(t, srv, http.MethodGet, "/api/config", nil, nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /api/config = %d, want 401", rec.Code)
+	}
+
+	// 3. First-time setup returns session cookie
+	rec = doReq(t, srv, http.MethodPost, "/api/auth/setup", map[string]string{"password": "secret123"}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("setup status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var sessionCookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == auth.SessionCookieName {
+			sessionCookie = c
+		}
+	}
+	if sessionCookie == nil {
+		t.Fatal("expected session cookie after setup")
+	}
+
+	// 4. Authed config fetch works and returns starter presets
+	rec = doReq(t, srv, http.MethodGet, "/api/config", nil, sessionCookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get config = %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "arm-2c12g") {
+		t.Fatalf("expected starter preset arm-2c12g, got: %s", rec.Body.String())
+	}
+
+	// 5. Parse OCI config snippet
+	rawOCI := "[DEFAULT]\nuser=ocid1.user.oc1..aaa\nfingerprint=11:22:33\ntenancy=ocid1.tenancy.oc1..bbb\nregion=ap-tokyo-1\n"
+	rec = doReq(t, srv, http.MethodPost, "/api/config/oci/parse", map[string]string{"raw_config": rawOCI}, sessionCookie)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "ocid1.user.oc1..aaa") {
+		t.Fatalf("parse oci failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 6. Generate SSH keypair
+	rec = doReq(t, srv, http.MethodPost, "/api/config/ssh/generate", nil, sessionCookie)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "ssh-ed25519") {
+		t.Fatalf("ssh generate failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 7. Create, activate, and delete preset
+	newPreset := config.Preset{
+		Name:                "自定义方案",
+		DisplayName:         "ARM-2",
+		Region:              "ap-tokyo-1",
+		Shape:               "VM.Standard.A1.Flex",
+		OCPUs:               2,
+		MemoryInGBs:         12,
+		BootVolumeSizeInGBs: 50,
+		AssignPublicIP:      true,
+		Retry: config.RetryConfig{
+			MaxHours:              24,
+			MinIntervalSec:        60,
+			MaxIntervalSec:        120,
+			Max429Streak:          3,
+			Backoff429BaseSec:     600,
+			MaxNetworkErrorStreak: 5,
+		},
+	}
+	rec = doReq(t, srv, http.MethodPost, "/api/presets", newPreset, sessionCookie)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create preset = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var createResp struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Preset config.Preset `json:"preset"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &createResp); err != nil {
+		t.Fatalf("unmarshal preset: %v", err)
+	}
+	if createResp.Data.Preset.ID == "" {
+		t.Fatal("expected generated preset id")
+	}
+
+	rec = doReq(t, srv, http.MethodPost, "/api/presets/"+createResp.Data.Preset.ID+"/activate", nil, sessionCookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("activate preset = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	rec = doReq(t, srv, http.MethodDelete, "/api/presets/"+createResp.Data.Preset.ID, nil, sessionCookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete preset = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	// 8. SPA fallback serves index.html on frontend routes, 404 on unknown /api/
+	rec = doReq(t, srv, http.MethodGet, "/presets", nil, nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "<html>spa</html>") {
+		t.Fatalf("SPA fallback failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doReq(t, srv, http.MethodGet, "/api/nonexistent", nil, sessionCookie)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown api route = %d, want 404", rec.Code)
+	}
+}
+
+func TestAPIOciDiscoverAndNotifyTestAndSSE(t *testing.T) {
+	srv, _ := newTestServer(t, &fakeOCIClient{})
+
+	// Setup and authenticate
+	rec := doReq(t, srv, http.MethodPost, "/api/auth/setup", map[string]string{"password": "password123"}, nil)
+	var cookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == auth.SessionCookieName {
+			cookie = c
+		}
+	}
+
+	// Discover
+	rec = doReq(t, srv, http.MethodPost, "/api/oci/discover", map[string]string{"region": "ap-tokyo-1"}, cookie)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "AP-TOKYO-1-AD-1") {
+		t.Fatalf("discover failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Preflight
+	rec = doReq(t, srv, http.MethodPost, "/api/sniper/preflight", nil, cookie)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"passed":true`) {
+		t.Fatalf("preflight failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Notify test (both disabled by default)
+	rec = doReq(t, srv, http.MethodPost, "/api/notify/test", nil, cookie)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"telegram"`) {
+		t.Fatalf("notify test failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// SSE stream pushes initial status event cleanly when canceled
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodGet, "/api/logs/stream", nil).WithContext(ctx)
+	req.AddCookie(cookie)
+	sseRec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.ServeHTTP(sseRec, req)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	<-done
+	if sseRec.Code != http.StatusOK || !strings.Contains(sseRec.Body.String(), "event: status") {
+		t.Fatalf("SSE initial status missing: %d %s", sseRec.Code, sseRec.Body.String())
+	}
+}

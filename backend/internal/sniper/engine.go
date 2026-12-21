@@ -1,0 +1,1229 @@
+package sniper
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Agonie0v0/oci-arm-sniper/backend/internal/config"
+)
+
+// ErrAlreadyRunning is returned by Start when the sniping loop is already active.
+var ErrAlreadyRunning = errors.New("抢机任务已在运行中")
+
+// ErrorKind categorizes errors returned by CloudClient calls.
+type ErrorKind string
+
+const (
+	ErrKindCapacity  ErrorKind = "capacity"
+	ErrKindRateLimit ErrorKind = "rate_limit"
+	ErrKindNetwork   ErrorKind = "network"
+	ErrKindFatal     ErrorKind = "fatal"
+)
+
+// AttemptError wraps a classified OCI/network error for the sniper state machine.
+type AttemptError struct {
+	Kind         ErrorKind
+	StatusCode   int
+	Code         string
+	Message      string
+	OpcRequestID string
+	Err          error
+}
+
+func (e *AttemptError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	var headerParts []string
+	if e.Kind != "" {
+		headerParts = append(headerParts, string(e.Kind))
+	}
+	if e.StatusCode > 0 {
+		headerParts = append(headerParts, fmt.Sprintf("HTTP %d", e.StatusCode))
+	}
+	if e.Code != "" {
+		headerParts = append(headerParts, e.Code)
+	}
+
+	msg := strings.TrimSpace(e.Message)
+	if msg == "" && e.Err != nil {
+		msg = e.Err.Error()
+	}
+	if e.OpcRequestID != "" {
+		if msg != "" {
+			msg = fmt.Sprintf("%s (opc-request-id: %s)", msg, e.OpcRequestID)
+		} else {
+			msg = fmt.Sprintf("opc-request-id: %s", e.OpcRequestID)
+		}
+	}
+
+	header := strings.Join(headerParts, " | ")
+	if header != "" && msg != "" {
+		return header + ": " + msg
+	}
+	if msg != "" {
+		return msg
+	}
+	return header
+}
+
+func (e *AttemptError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// ConfigProvider reads live application configuration and the currently active preset.
+type ConfigProvider interface {
+	Get() config.AppConfig
+	ActivePreset() (config.Preset, bool)
+}
+
+// CloudClient abstracts OCI compute operations needed by the sniping engine.
+type CloudClient interface {
+	FindAliveInstance(ctx context.Context, compartmentID, displayName string) (*config.SniperResult, error)
+	LaunchInstance(ctx context.Context, preset config.Preset, ad string) (*config.SniperResult, error)
+	WaitForInstanceIP(ctx context.Context, instanceID string, timeout time.Duration) (lifecycleState, publicIP, privateIP string, err error)
+}
+
+// CloudClientFactory builds a CloudClient for a given OCI config and region override.
+type CloudClientFactory func(cfg config.OCIConfig, regionOverride string) (CloudClient, error)
+
+// NotifyEvent categorizes outbound notifications emitted by the engine.
+type NotifyEvent string
+
+const (
+	NotifySuccess    NotifyEvent = "success"
+	NotifyFatalError NotifyEvent = "fatal_error"
+	NotifyTimeout    NotifyEvent = "timeout"
+	NotifyHeartbeat  NotifyEvent = "heartbeat"
+)
+
+// NotifyMessage is a structured notification payload passed to Notifier.
+type NotifyMessage struct {
+	Event  NotifyEvent
+	Title  string
+	Body   string
+	Fields [][2]string
+}
+
+// Notifier dispatches notifications according to NotifyConfig.
+type Notifier interface {
+	Send(ctx context.Context, cfg config.NotifyConfig, msg NotifyMessage)
+}
+
+const (
+	defaultIPWaitTimeout       = 180 * time.Second
+	defaultMinIntervalSec      = 60
+	defaultMaxIntervalSec      = 120
+	defaultMax429Streak        = 5
+	defaultBackoff429BaseSec   = 300
+	defaultMaxNetworkStreak    = 10
+	networkBackoffBaseSec      = 30
+	networkBackoffMaxSec       = 120
+	notifySendTimeout          = 15 * time.Second
+)
+
+// Engine drives the OCI ARM sniping state machine.
+type Engine struct {
+	cfg      ConfigProvider
+	logs     *LogHub
+	notifier Notifier
+	factory  CloudClientFactory
+
+	// Injectable hooks for deterministic unit testing.
+	nowFunc       func() time.Time
+	sleepFunc     func(ctx context.Context, wake <-chan struct{}, d time.Duration) (woken bool, canceled bool)
+	randIntn      func(int) int
+	ipWaitTimeout time.Duration
+
+	// opMu serializes lifecycle transitions (Start, Stop, HotRestartIfRunning, synchronous ProbeOnce).
+	opMu sync.Mutex
+
+	// mu protects status and active goroutine handles.
+	mu      sync.Mutex
+	status  config.SniperStatus
+	running bool
+	cancel  context.CancelFunc
+	wakeCh  chan struct{}
+	doneCh  chan struct{}
+}
+
+// NewEngine constructs a new sniping engine in StateIdle.
+func NewEngine(cfg ConfigProvider, logs *LogHub, notifier Notifier, factory CloudClientFactory) *Engine {
+	return &Engine{
+		cfg:           cfg,
+		logs:          logs,
+		notifier:      notifier,
+		factory:       factory,
+		nowFunc:       time.Now,
+		sleepFunc:     defaultSleep,
+		randIntn:      rand.IntN,
+		ipWaitTimeout: defaultIPWaitTimeout,
+		status: config.SniperStatus{
+			State: config.StateIdle,
+		},
+	}
+}
+
+func defaultSleep(ctx context.Context, wake <-chan struct{}, d time.Duration) (woken bool, canceled bool) {
+	if d <= 0 {
+		select {
+		case <-ctx.Done():
+			return false, true
+		case <-wake:
+			return true, false
+		default:
+			return false, false
+		}
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false, true
+	case <-wake:
+		return true, false
+	case <-timer.C:
+		return false, false
+	}
+}
+
+// Status returns a deep-cloned snapshot of the current engine status.
+func (e *Engine) Status() config.SniperStatus {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return cloneStatus(e.status)
+}
+
+// IsRunning reports whether a background sniping loop is currently active.
+func (e *Engine) IsRunning() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.running
+}
+
+// Start validates configuration, creates the CloudClient, and starts the sniping loop.
+func (e *Engine) Start() (config.SniperStatus, error) {
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
+	return e.startLocked()
+}
+
+func (e *Engine) startLocked() (config.SniperStatus, error) {
+	e.mu.Lock()
+	if e.running {
+		st := cloneStatus(e.status)
+		e.mu.Unlock()
+		return st, ErrAlreadyRunning
+	}
+	e.mu.Unlock()
+
+	appCfg, preset, err := e.validateConfig()
+	if err != nil {
+		return e.Status(), err
+	}
+
+	effectiveRegion := preset.EffectiveRegion(appCfg.OCI.Region)
+	client, err := e.factory(appCfg.OCI, effectiveRegion)
+	if err != nil {
+		return e.Status(), fmt.Errorf("初始化 OCI 客户端失败: %w", err)
+	}
+
+	now := e.nowFunc()
+	var deadlinePtr *time.Time
+	if preset.Retry.MaxHours > 0 {
+		dl := now.Add(time.Duration(preset.Retry.MaxHours * float64(time.Hour)))
+		deadlinePtr = &dl
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	wakeCh := make(chan struct{}, 1)
+	doneCh := make(chan struct{})
+
+	e.mu.Lock()
+	if e.running {
+		st := cloneStatus(e.status)
+		e.mu.Unlock()
+		cancel()
+		return st, ErrAlreadyRunning
+	}
+	e.running = true
+	e.cancel = cancel
+	e.wakeCh = wakeCh
+	e.doneCh = doneCh
+	e.status = config.SniperStatus{
+		State:            config.StateRunning,
+		ActivePresetID:   preset.ID,
+		ActivePresetName: preset.Name,
+		StartedAt:        &now,
+		DeadlineAt:       deadlinePtr,
+	}
+	st := cloneStatus(e.status)
+	e.mu.Unlock()
+
+	e.logInfo("启动抢机任务: 方案 [%s]，实例名 [%s]，区域 [%s]，可用区 %v，规格 %s (%.0fC/%.0fG)",
+		preset.Name, preset.DisplayName, effectiveRegion, preset.AvailabilityDomains,
+		preset.Shape, preset.OCPUs, preset.MemoryInGBs)
+	e.broadcastStatus(st)
+
+	go e.runLoop(ctx, client, appCfg.OCI.EffectiveCompartment(), effectiveRegion, preset, now, deadlinePtr, wakeCh, doneCh)
+	return st, nil
+}
+
+// Stop cancels the running loop, waits for clean shutdown, and returns to StateIdle
+// (preserving StateSucceeded if the instance was already created).
+func (e *Engine) Stop() config.SniperStatus {
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
+	return e.stopLocked(true)
+}
+
+func (e *Engine) stopLocked(logStop bool) config.SniperStatus {
+	e.mu.Lock()
+	if !e.running {
+		st := cloneStatus(e.status)
+		e.mu.Unlock()
+		return st
+	}
+	cancel := e.cancel
+	doneCh := e.doneCh
+	e.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if doneCh != nil {
+		<-doneCh
+	}
+
+	e.mu.Lock()
+	transitioned := false
+	if e.status.State == config.StateRunning || e.status.State == config.StateCooling429 {
+		e.status.State = config.StateIdle
+		e.status.NextAttemptAt = nil
+		transitioned = true
+	}
+	st := cloneStatus(e.status)
+	e.mu.Unlock()
+
+	if transitioned {
+		if logStop {
+			e.logInfo("抢机任务已停止，状态恢复为空闲")
+		}
+		e.broadcastStatus(st)
+	}
+	return st
+}
+
+// HotRestartIfRunning stops and immediately restarts the engine with the latest active preset
+// if it is currently running or cooling down from 429.
+func (e *Engine) HotRestartIfRunning() (bool, error) {
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
+
+	e.mu.Lock()
+	active := e.running && (e.status.State == config.StateRunning || e.status.State == config.StateCooling429)
+	e.mu.Unlock()
+
+	if !active {
+		return false, nil
+	}
+
+	e.logInfo("配置已更新，正在按新参数自动重启抢机任务...")
+	st := e.stopLocked(false)
+	if st.State == config.StateSucceeded {
+		// Instance succeeded right before restart took effect; do not start another loop.
+		return false, nil
+	}
+
+	if _, err := e.startLocked(); err != nil {
+		e.logError("热重启抢机任务失败: %v", err)
+		return false, err
+	}
+	return true, nil
+}
+
+// ProbeOnce either wakes a running/cooling loop immediately, or executes a single
+// synchronous attempt (alive check + launch + IP wait on success) when idle.
+func (e *Engine) ProbeOnce(ctx context.Context) (config.SniperStatus, error) {
+	// Fast path: if already running/cooling, wake immediately without waiting on opMu.
+	e.mu.Lock()
+	if e.running && (e.status.State == config.StateRunning || e.status.State == config.StateCooling429) {
+		wakeCh := e.wakeCh
+		st := cloneStatus(e.status)
+		e.mu.Unlock()
+		if wakeCh != nil {
+			select {
+			case wakeCh <- struct{}{}:
+			default:
+			}
+		}
+		e.logInfo("收到手动探测指令，立即唤醒抢机任务")
+		return st, nil
+	}
+	e.mu.Unlock()
+
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
+
+	// Re-check under opMu in case Start() raced ahead.
+	e.mu.Lock()
+	if e.running && (e.status.State == config.StateRunning || e.status.State == config.StateCooling429) {
+		wakeCh := e.wakeCh
+		st := cloneStatus(e.status)
+		e.mu.Unlock()
+		if wakeCh != nil {
+			select {
+			case wakeCh <- struct{}{}:
+			default:
+			}
+		}
+		e.logInfo("收到手动探测指令，立即唤醒抢机任务")
+		return st, nil
+	}
+	e.mu.Unlock()
+
+	appCfg, preset, err := e.validateConfig()
+	if err != nil {
+		return e.Status(), err
+	}
+
+	effectiveRegion := preset.EffectiveRegion(appCfg.OCI.Region)
+	client, err := e.factory(appCfg.OCI, effectiveRegion)
+	if err != nil {
+		return e.Status(), fmt.Errorf("初始化 OCI 客户端失败: %w", err)
+	}
+
+	now := e.nowFunc()
+	compartmentID := appCfg.OCI.EffectiveCompartment()
+	ad := preset.AvailabilityDomains[0]
+
+	e.mu.Lock()
+	e.status.ActivePresetID = preset.ID
+	e.status.ActivePresetName = preset.Name
+	e.status.NextAttemptAt = nil
+	e.status.LastError = ""
+	if e.status.StartedAt == nil {
+		t := now
+		e.status.StartedAt = &t
+	}
+	e.mu.Unlock()
+
+	e.logInfo("执行单次手动探测: 方案 [%s]，可用区 [%s]", preset.Name, ad)
+
+	// 1. Alive instance check.
+	alive, err := client.FindAliveInstance(ctx, compartmentID, preset.DisplayName)
+	if err != nil {
+		if ctx.Err() != nil {
+			return e.Status(), ctx.Err()
+		}
+		ae := classifyError(err)
+		st := e.recordProbeError(ae)
+		return st, nil
+	}
+	if alive != nil {
+		st := e.completeAliveSuccess(alive, effectiveRegion, preset, now)
+		return st, nil
+	}
+
+	// 2. Single launch attempt.
+	attemptTime := e.nowFunc()
+	e.mu.Lock()
+	e.status.Attempts++
+	e.status.LastAttemptAt = &attemptTime
+	e.mu.Unlock()
+
+	res, err := client.LaunchInstance(ctx, preset, ad)
+	if err != nil {
+		if ctx.Err() != nil {
+			return e.Status(), ctx.Err()
+		}
+		ae := classifyError(err)
+		st := e.recordProbeError(ae)
+		return st, nil
+	}
+
+	st := e.completeLaunchSuccess(ctx, client, res, effectiveRegion, ad, preset, now)
+	return st, nil
+}
+
+func (e *Engine) recordProbeError(ae *AttemptError) config.SniperStatus {
+	errText := ae.Error()
+	e.mu.Lock()
+	e.status.LastError = errText
+	e.status.NextAttemptAt = nil
+	switch ae.Kind {
+	case ErrKindCapacity:
+		e.status.CapacityErrors++
+		e.status.State = config.StateIdle
+	case ErrKindRateLimit:
+		e.status.RateLimitHits++
+		e.status.State = config.StateIdle
+	case ErrKindNetwork:
+		e.status.NetworkErrors++
+		e.status.State = config.StateIdle
+	default:
+		e.status.State = config.StateStoppedError
+	}
+	st := cloneStatus(e.status)
+	e.mu.Unlock()
+
+	switch ae.Kind {
+	case ErrKindCapacity:
+		e.logWarn("单次探测结果: 当前可用区暂无容量 (%s)", errText)
+	case ErrKindRateLimit:
+		e.logWarn("单次探测结果: 触发 OCI 429 限流 (%s)", errText)
+	case ErrKindNetwork:
+		e.logWarn("单次探测结果: 网络请求异常 (%s)", errText)
+	default:
+		e.logError("单次探测失败（不可恢复错误）: HTTP %d, Code: %s, OpcRequestID: %s, Message: %s",
+			ae.StatusCode, ae.Code, ae.OpcRequestID, ae.Message)
+	}
+
+	e.broadcastStatus(st)
+	return st
+}
+
+func (e *Engine) validateConfig() (config.AppConfig, config.Preset, error) {
+	if e.cfg == nil {
+		return config.AppConfig{}, config.Preset{}, errors.New("未配置参数提供器")
+	}
+	if e.factory == nil {
+		return config.AppConfig{}, config.Preset{}, errors.New("未配置 OCI 客户端工厂")
+	}
+
+	appCfg := e.cfg.Get()
+	preset, ok := e.cfg.ActivePreset()
+	if !ok {
+		return config.AppConfig{}, config.Preset{}, errors.New("未找到已激活的抢机方案，请先选择或创建方案")
+	}
+	if strings.TrimSpace(appCfg.OCI.TenancyOCID) == "" || strings.TrimSpace(appCfg.OCI.KeyFilePath) == "" {
+		return config.AppConfig{}, config.Preset{}, errors.New("OCI 认证配置不完整：请先填写 Tenancy OCID 和 API 私钥文件")
+	}
+	if len(preset.AvailabilityDomains) == 0 {
+		return config.AppConfig{}, config.Preset{}, errors.New("当前方案未配置可用区 (Availability Domains)")
+	}
+	if strings.TrimSpace(preset.SubnetID) == "" {
+		return config.AppConfig{}, config.Preset{}, errors.New("当前方案未配置子网 OCID (Subnet ID)")
+	}
+	if strings.TrimSpace(preset.ImageID) == "" {
+		return config.AppConfig{}, config.Preset{}, errors.New("当前方案未配置系统镜像 OCID (Image ID)")
+	}
+
+	return appCfg, preset, nil
+}
+
+func (e *Engine) runLoop(
+	ctx context.Context,
+	client CloudClient,
+	compartmentID string,
+	effectiveRegion string,
+	preset config.Preset,
+	startedAt time.Time,
+	deadline *time.Time,
+	wakeCh <-chan struct{},
+	doneCh chan struct{},
+) {
+	defer func() {
+		e.mu.Lock()
+		if e.doneCh == doneCh {
+			e.running = false
+			e.cancel = nil
+			e.wakeCh = nil
+		}
+		e.mu.Unlock()
+		close(doneCh)
+	}()
+
+	minIntervalSec, maxIntervalSec, max429, backoff429BaseSec, maxNetStreak := normalizeRetry(preset.Retry)
+
+	adIdx := 0
+	rateLimitStreak := 0
+	networkStreak := 0
+	lastHeartbeat := startedAt
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		now := e.nowFunc()
+
+		// Check deadline before every launch attempt.
+		if deadline != nil && !now.Before(*deadline) {
+			e.finishTimeout(preset, startedAt, now)
+			return
+		}
+
+		// Heartbeat check.
+		e.maybeSendHeartbeat(preset, startedAt, now, &lastHeartbeat)
+
+		// Check whether a live instance already exists before launching.
+		alive, err := client.FindAliveInstance(ctx, compartmentID, preset.DisplayName)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			ae := classifyError(err)
+			if stop := e.handleAttemptError(
+				ctx, wakeCh, ae, preset, "", startedAt, deadline,
+				minIntervalSec, maxIntervalSec, max429, backoff429BaseSec, maxNetStreak,
+				&rateLimitStreak, &networkStreak,
+			); stop {
+				return
+			}
+			continue
+		}
+		if alive != nil {
+			e.completeAliveSuccess(alive, effectiveRegion, preset, startedAt)
+			return
+		}
+
+		// Pick availability domain round-robin.
+		ad := preset.AvailabilityDomains[adIdx%len(preset.AvailabilityDomains)]
+		adIdx++
+
+		attemptAt := e.nowFunc()
+		e.mu.Lock()
+		e.status.State = config.StateRunning
+		e.status.Attempts++
+		e.status.LastAttemptAt = &attemptAt
+		e.status.NextAttemptAt = nil
+		attemptNum := e.status.Attempts
+		st := cloneStatus(e.status)
+		e.mu.Unlock()
+
+		e.broadcastStatus(st)
+		e.logInfo("第 %d 次尝试创建实例 [%s] (AD: %s, 规格: %s %.0fC/%.0fG)...",
+			attemptNum, preset.DisplayName, ad, preset.Shape, preset.OCPUs, preset.MemoryInGBs)
+
+		res, err := client.LaunchInstance(ctx, preset, ad)
+		if err == nil {
+			e.completeLaunchSuccess(ctx, client, res, effectiveRegion, ad, preset, startedAt)
+			return
+		}
+
+		if ctx.Err() != nil {
+			return
+		}
+
+		ae := classifyError(err)
+		if stop := e.handleAttemptError(
+			ctx, wakeCh, ae, preset, ad, startedAt, deadline,
+			minIntervalSec, maxIntervalSec, max429, backoff429BaseSec, maxNetStreak,
+			&rateLimitStreak, &networkStreak,
+		); stop {
+			return
+		}
+	}
+}
+
+func (e *Engine) handleAttemptError(
+	ctx context.Context,
+	wakeCh <-chan struct{},
+	ae *AttemptError,
+	preset config.Preset,
+	ad string,
+	startedAt time.Time,
+	deadline *time.Time,
+	minIntervalSec int,
+	maxIntervalSec int,
+	max429 int,
+	backoff429BaseSec int,
+	maxNetStreak int,
+	rateLimitStreak *int,
+	networkStreak *int,
+) (shouldStop bool) {
+	now := e.nowFunc()
+	errText := ae.Error()
+
+	switch ae.Kind {
+	case ErrKindCapacity:
+		*rateLimitStreak = 0
+		*networkStreak = 0
+
+		waitSec := minIntervalSec
+		if maxIntervalSec > minIntervalSec {
+			waitSec += e.randIntn(maxIntervalSec - minIntervalSec + 1)
+		}
+		waitDur := time.Duration(waitSec) * time.Second
+
+		if deadline != nil {
+			remaining := deadline.Sub(now)
+			if remaining <= 0 {
+				e.finishTimeout(preset, startedAt, now)
+				return true
+			}
+			if waitDur > remaining {
+				waitDur = remaining
+			}
+		}
+
+		nextAt := now.Add(waitDur)
+		e.mu.Lock()
+		e.status.State = config.StateRunning
+		e.status.CapacityErrors++
+		e.status.NextAttemptAt = &nextAt
+		e.status.LastError = errText
+		st := cloneStatus(e.status)
+		e.mu.Unlock()
+
+		adLabel := ad
+		if adLabel == "" {
+			adLabel = "当前区域"
+		}
+		e.logInfo("[%s] 暂无可用容量，将在 %s 后继续尝试（下次时间: %s）",
+			adLabel, formatDurationCN(waitDur), nextAt.Format("15:04:05"))
+		e.broadcastStatus(st)
+
+		woken, canceled := e.sleepFunc(ctx, wakeCh, waitDur)
+		if canceled {
+			return true
+		}
+		if woken {
+			e.logInfo("等待已被手动探测中断，立即发起下一轮尝试")
+		}
+		return false
+
+	case ErrKindRateLimit:
+		*rateLimitStreak++
+		*networkStreak = 0
+
+		if *rateLimitStreak >= max429 {
+			e.mu.Lock()
+			e.status.State = config.StateStoppedError
+			e.status.RateLimitHits++
+			e.status.NextAttemptAt = nil
+			e.status.LastError = errText
+			st := cloneStatus(e.status)
+			e.mu.Unlock()
+
+			e.logError("连续触发 OCI 429 限流 %d 次（达到上限 %d），停止抢机: %s",
+				*rateLimitStreak, max429, errText)
+			e.broadcastStatus(st)
+			e.sendFatalNotification(preset, st, ae, fmt.Sprintf("连续触发 429 限流 %d 次，已自动停止", *rateLimitStreak))
+			return true
+		}
+
+		shift := *rateLimitStreak - 1
+		if shift > 20 {
+			shift = 20
+		}
+		backoffSec := backoff429BaseSec * (1 << shift)
+		waitDur := time.Duration(backoffSec) * time.Second
+
+		if deadline != nil {
+			remaining := deadline.Sub(now)
+			if remaining <= 0 {
+				e.finishTimeout(preset, startedAt, now)
+				return true
+			}
+			if waitDur > remaining {
+				waitDur = remaining
+			}
+		}
+
+		nextAt := now.Add(waitDur)
+		e.mu.Lock()
+		e.status.State = config.StateCooling429
+		e.status.RateLimitHits++
+		e.status.NextAttemptAt = &nextAt
+		e.status.LastError = errText
+		st := cloneStatus(e.status)
+		e.mu.Unlock()
+
+		e.logWarn("触发 OCI 429 限流（连续第 %d/%d 次），进入冷静期 %s（将于 %s 重试）",
+			*rateLimitStreak, max429, formatDurationCN(waitDur), nextAt.Format("15:04:05"))
+		e.broadcastStatus(st)
+
+		woken, canceled := e.sleepFunc(ctx, wakeCh, waitDur)
+		if canceled {
+			return true
+		}
+		if woken {
+			e.logInfo("429 冷静期已被手动探测中断，立即重试")
+		}
+		return false
+
+	case ErrKindNetwork:
+		*networkStreak++
+
+		if *networkStreak >= maxNetStreak {
+			e.mu.Lock()
+			e.status.State = config.StateStoppedError
+			e.status.NetworkErrors++
+			e.status.NextAttemptAt = nil
+			e.status.LastError = errText
+			st := cloneStatus(e.status)
+			e.mu.Unlock()
+
+			e.logError("连续网络错误 %d 次（达到上限 %d），停止抢机: %s",
+				*networkStreak, maxNetStreak, errText)
+			e.broadcastStatus(st)
+			e.sendFatalNotification(preset, st, ae, fmt.Sprintf("连续网络异常 %d 次，已自动停止", *networkStreak))
+			return true
+		}
+
+		shift := *networkStreak - 1
+		if shift > 10 {
+			shift = 10
+		}
+		backoffSec := networkBackoffBaseSec * (1 << shift)
+		if backoffSec > networkBackoffMaxSec {
+			backoffSec = networkBackoffMaxSec
+		}
+		waitDur := time.Duration(backoffSec) * time.Second
+
+		if deadline != nil {
+			remaining := deadline.Sub(now)
+			if remaining <= 0 {
+				e.finishTimeout(preset, startedAt, now)
+				return true
+			}
+			if waitDur > remaining {
+				waitDur = remaining
+			}
+		}
+
+		nextAt := now.Add(waitDur)
+		e.mu.Lock()
+		e.status.State = config.StateRunning
+		e.status.NetworkErrors++
+		e.status.NextAttemptAt = &nextAt
+		e.status.LastError = errText
+		st := cloneStatus(e.status)
+		e.mu.Unlock()
+
+		e.logWarn("网络请求异常（连续第 %d/%d 次）: %s，将在 %s 后重试",
+			*networkStreak, maxNetStreak, errText, formatDurationCN(waitDur))
+		e.broadcastStatus(st)
+
+		woken, canceled := e.sleepFunc(ctx, wakeCh, waitDur)
+		if canceled {
+			return true
+		}
+		if woken {
+			e.logInfo("网络重试等待已被手动探测中断，立即尝试")
+		}
+		return false
+
+	default:
+		// ErrKindFatal or unclassified error stops immediately.
+		e.mu.Lock()
+		e.status.State = config.StateStoppedError
+		e.status.NextAttemptAt = nil
+		e.status.LastError = errText
+		st := cloneStatus(e.status)
+		e.mu.Unlock()
+
+		e.logError("遇到致命错误，立即停止抢机 (HTTP %d, Code: %s, OpcRequestID: %s): %s",
+			ae.StatusCode, ae.Code, ae.OpcRequestID, ae.Message)
+		e.broadcastStatus(st)
+		e.sendFatalNotification(preset, st, ae, "遇到不可恢复的 OCI 错误，已停止抢机")
+		return true
+	}
+}
+
+func (e *Engine) completeAliveSuccess(
+	alive *config.SniperResult,
+	effectiveRegion string,
+	preset config.Preset,
+	startedAt time.Time,
+) config.SniperStatus {
+	res := *alive
+	if res.Region == "" {
+		res.Region = effectiveRegion
+	}
+	if res.DisplayName == "" {
+		res.DisplayName = preset.DisplayName
+	}
+
+	e.mu.Lock()
+	e.status.State = config.StateSucceeded
+	e.status.NextAttemptAt = nil
+	e.status.LastError = ""
+	resCopy := res
+	e.status.Result = &resCopy
+	st := cloneStatus(e.status)
+	e.mu.Unlock()
+
+	e.logSuccess("检测到目标实例已存在 (名称: %s, ID: %s, 状态: %s, 公网IP: %s)，停止抢机",
+		res.DisplayName, res.InstanceID, res.LifecycleState, fallbackDash(res.PublicIP))
+	e.broadcastStatus(st)
+
+	e.sendNotify(NotifySuccess, NotifyMessage{
+		Event: NotifySuccess,
+		Title: "实例已存在，停止抢机",
+		Body:  fmt.Sprintf("方案 [%s] 检测到已有存活实例，已自动停止抢机任务。", preset.Name),
+		Fields: [][2]string{
+			{"方案", preset.Name},
+			{"实例名称", res.DisplayName},
+			{"实例 ID", res.InstanceID},
+			{"状态", fallbackDash(res.LifecycleState)},
+			{"区域", fallbackDash(res.Region)},
+			{"可用区", fallbackDash(res.AvailabilityDomain)},
+			{"规格", formatSpecs(res)},
+			{"公网 IP", fallbackDash(res.PublicIP)},
+			{"私网 IP", fallbackDash(res.PrivateIP)},
+			{"耗时", formatDurationCN(e.nowFunc().Sub(startedAt))},
+		},
+	})
+
+	return st
+}
+
+func (e *Engine) completeLaunchSuccess(
+	ctx context.Context,
+	client CloudClient,
+	launched *config.SniperResult,
+	effectiveRegion string,
+	ad string,
+	preset config.Preset,
+	startedAt time.Time,
+) config.SniperStatus {
+	var res config.SniperResult
+	if launched != nil {
+		res = *launched
+	}
+	if res.DisplayName == "" {
+		res.DisplayName = preset.DisplayName
+	}
+	if res.Region == "" {
+		res.Region = effectiveRegion
+	}
+	if res.AvailabilityDomain == "" {
+		res.AvailabilityDomain = ad
+	}
+	if res.Shape == "" {
+		res.Shape = preset.Shape
+	}
+	if res.OCPUs == 0 {
+		res.OCPUs = preset.OCPUs
+	}
+	if res.MemoryInGBs == 0 {
+		res.MemoryInGBs = preset.MemoryInGBs
+	}
+
+	e.mu.Lock()
+	e.status.State = config.StateSucceeded
+	e.status.NextAttemptAt = nil
+	e.status.LastError = ""
+	initialCopy := res
+	e.status.Result = &initialCopy
+	st := cloneStatus(e.status)
+	e.mu.Unlock()
+
+	e.logSuccess("抢机成功！实例已创建 (ID: %s, AD: %s)，正在等待分配 IP...", res.InstanceID, res.AvailabilityDomain)
+	e.broadcastStatus(st)
+
+	// Wait for public/private IP assignment; failure here does not revert StateSucceeded.
+	if res.InstanceID != "" {
+		lifecycle, pubIP, privIP, err := client.WaitForInstanceIP(ctx, res.InstanceID, e.ipWaitTimeout)
+		if err != nil {
+			e.logWarn("实例创建成功，但获取 IP 超时或失败 (%v)，请前往 OCI 控制台查看", err)
+		} else {
+			if lifecycle != "" {
+				res.LifecycleState = lifecycle
+			}
+			if pubIP != "" {
+				res.PublicIP = pubIP
+			}
+			if privIP != "" {
+				res.PrivateIP = privIP
+			}
+			e.logSuccess("实例信息已更新: 状态 [%s], 公网 IP [%s], 私网 IP [%s]",
+				fallbackDash(res.LifecycleState), fallbackDash(res.PublicIP), fallbackDash(res.PrivateIP))
+		}
+	}
+
+	e.mu.Lock()
+	finalCopy := res
+	e.status.Result = &finalCopy
+	st = cloneStatus(e.status)
+	e.mu.Unlock()
+
+	e.broadcastStatus(st)
+
+	elapsed := e.nowFunc().Sub(startedAt)
+	e.sendNotify(NotifySuccess, NotifyMessage{
+		Event: NotifySuccess,
+		Title: "OCI ARM 实例抢机成功",
+		Body:  fmt.Sprintf("方案 [%s] 已成功创建实例！", preset.Name),
+		Fields: [][2]string{
+			{"方案", preset.Name},
+			{"实例名称", res.DisplayName},
+			{"实例 ID", res.InstanceID},
+			{"状态", fallbackDash(res.LifecycleState)},
+			{"区域", fallbackDash(res.Region)},
+			{"可用区", fallbackDash(res.AvailabilityDomain)},
+			{"规格", formatSpecs(res)},
+			{"公网 IP", fallbackDash(res.PublicIP)},
+			{"私网 IP", fallbackDash(res.PrivateIP)},
+			{"尝试次数", fmt.Sprintf("%d", st.Attempts)},
+			{"总耗时", formatDurationCN(elapsed)},
+		},
+	})
+
+	return st
+}
+
+func (e *Engine) finishTimeout(preset config.Preset, startedAt, now time.Time) {
+	e.mu.Lock()
+	e.status.State = config.StateStoppedTimeout
+	e.status.NextAttemptAt = nil
+	st := cloneStatus(e.status)
+	e.mu.Unlock()
+
+	elapsed := now.Sub(startedAt)
+	e.logWarn("抢机任务已达到最大运行时长上限 (%s)，自动停止。共尝试 %d 次，无容量 %d 次，429 限流 %d 次",
+		formatDurationCN(elapsed), st.Attempts, st.CapacityErrors, st.RateLimitHits)
+	e.broadcastStatus(st)
+
+	e.sendNotify(NotifyTimeout, NotifyMessage{
+		Event: NotifyTimeout,
+		Title: "抢机任务已超时停止",
+		Body:  fmt.Sprintf("方案 [%s] 已达到最大运行时长，任务已自动结束。", preset.Name),
+		Fields: [][2]string{
+			{"方案", preset.Name},
+			{"运行时长", formatDurationCN(elapsed)},
+			{"总尝试次数", fmt.Sprintf("%d", st.Attempts)},
+			{"容量不足次数", fmt.Sprintf("%d", st.CapacityErrors)},
+			{"429 限流次数", fmt.Sprintf("%d", st.RateLimitHits)},
+			{"网络错误次数", fmt.Sprintf("%d", st.NetworkErrors)},
+		},
+	})
+}
+
+func (e *Engine) maybeSendHeartbeat(preset config.Preset, startedAt, now time.Time, lastHeartbeat *time.Time) {
+	if e.cfg == nil {
+		return
+	}
+	notifyCfg := e.cfg.Get().Notify
+	if notifyCfg.HeartbeatHours <= 0 {
+		return
+	}
+	interval := time.Duration(notifyCfg.HeartbeatHours) * time.Hour
+	if now.Sub(*lastHeartbeat) < interval {
+		return
+	}
+	*lastHeartbeat = now
+
+	st := e.Status()
+	elapsed := now.Sub(startedAt)
+	e.logInfo("发送运行心跳摘要: 已运行 %s，尝试 %d 次，容量不足 %d 次",
+		formatDurationCN(elapsed), st.Attempts, st.CapacityErrors)
+
+	e.sendNotify(NotifyHeartbeat, NotifyMessage{
+		Event: NotifyHeartbeat,
+		Title: "抢机任务运行心跳报告",
+		Body:  fmt.Sprintf("方案 [%s] 仍在持续运行中。", preset.Name),
+		Fields: [][2]string{
+			{"方案", preset.Name},
+			{"已运行时长", formatDurationCN(elapsed)},
+			{"总尝试次数", fmt.Sprintf("%d", st.Attempts)},
+			{"容量不足次数", fmt.Sprintf("%d", st.CapacityErrors)},
+			{"429 限流次数", fmt.Sprintf("%d", st.RateLimitHits)},
+			{"网络错误次数", fmt.Sprintf("%d", st.NetworkErrors)},
+		},
+	})
+}
+
+func (e *Engine) sendFatalNotification(preset config.Preset, st config.SniperStatus, ae *AttemptError, body string) {
+	fields := [][2]string{
+		{"方案", preset.Name},
+		{"错误类型", string(ae.Kind)},
+		{"尝试次数", fmt.Sprintf("%d", st.Attempts)},
+	}
+	if ae.StatusCode > 0 {
+		fields = append(fields, [2]string{"HTTP 状态码", fmt.Sprintf("%d", ae.StatusCode)})
+	}
+	if ae.Code != "" {
+		fields = append(fields, [2]string{"错误码", ae.Code})
+	}
+	if ae.OpcRequestID != "" {
+		fields = append(fields, [2]string{"opc-request-id", ae.OpcRequestID})
+	}
+	fields = append(fields, [2]string{"错误详情", ae.Error()})
+
+	e.sendNotify(NotifyFatalError, NotifyMessage{
+		Event:  NotifyFatalError,
+		Title:  "抢机任务因错误停止",
+		Body:   body,
+		Fields: fields,
+	})
+}
+
+func (e *Engine) sendNotify(event NotifyEvent, msg NotifyMessage) {
+	if e.notifier == nil || e.cfg == nil {
+		return
+	}
+	notifyCfg := e.cfg.Get().Notify
+	switch event {
+	case NotifySuccess:
+		if !notifyCfg.OnSuccess {
+			return
+		}
+	case NotifyFatalError:
+		if !notifyCfg.OnFatalError {
+			return
+		}
+	case NotifyTimeout:
+		if !notifyCfg.OnTimeout {
+			return
+		}
+	case NotifyHeartbeat:
+		if notifyCfg.HeartbeatHours <= 0 {
+			return
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), notifySendTimeout)
+	defer cancel()
+	e.notifier.Send(ctx, notifyCfg, msg)
+}
+
+func (e *Engine) logInfo(format string, args ...any) {
+	if e.logs != nil {
+		e.logs.Info(format, args...)
+	}
+}
+
+func (e *Engine) logWarn(format string, args ...any) {
+	if e.logs != nil {
+		e.logs.Warn(format, args...)
+	}
+}
+
+func (e *Engine) logError(format string, args ...any) {
+	if e.logs != nil {
+		e.logs.Error(format, args...)
+	}
+}
+
+func (e *Engine) logSuccess(format string, args ...any) {
+	if e.logs != nil {
+		e.logs.Success(format, args...)
+	}
+}
+
+func (e *Engine) broadcastStatus(st config.SniperStatus) {
+	if e.logs != nil {
+		e.logs.BroadcastStatus(st)
+	}
+}
+
+func classifyError(err error) *AttemptError {
+	var ae *AttemptError
+	if errors.As(err, &ae) && ae != nil {
+		if ae.Kind == "" {
+			copied := *ae
+			copied.Kind = ErrKindFatal
+			return &copied
+		}
+		return ae
+	}
+	return &AttemptError{
+		Kind:    ErrKindFatal,
+		Message: err.Error(),
+		Err:     err,
+	}
+}
+
+func normalizeRetry(r config.RetryConfig) (minSec, maxSec, max429, backoff429Base, maxNet int) {
+	minSec = r.MinIntervalSec
+	maxSec = r.MaxIntervalSec
+	if minSec <= 0 && maxSec <= 0 {
+		minSec = defaultMinIntervalSec
+		maxSec = defaultMaxIntervalSec
+	} else if minSec < 0 {
+		minSec = 0
+	}
+	if maxSec < minSec {
+		maxSec = minSec
+	}
+
+	max429 = r.Max429Streak
+	if max429 <= 0 {
+		max429 = defaultMax429Streak
+	}
+
+	backoff429Base = r.Backoff429BaseSec
+	if backoff429Base <= 0 {
+		backoff429Base = defaultBackoff429BaseSec
+	}
+
+	maxNet = r.MaxNetworkErrorStreak
+	if maxNet <= 0 {
+		maxNet = defaultMaxNetworkStreak
+	}
+	return minSec, maxSec, max429, backoff429Base, maxNet
+}
+
+func cloneStatus(s config.SniperStatus) config.SniperStatus {
+	out := s
+	if s.StartedAt != nil {
+		t := *s.StartedAt
+		out.StartedAt = &t
+	}
+	if s.DeadlineAt != nil {
+		t := *s.DeadlineAt
+		out.DeadlineAt = &t
+	}
+	if s.NextAttemptAt != nil {
+		t := *s.NextAttemptAt
+		out.NextAttemptAt = &t
+	}
+	if s.LastAttemptAt != nil {
+		t := *s.LastAttemptAt
+		out.LastAttemptAt = &t
+	}
+	if s.Result != nil {
+		r := *s.Result
+		out.Result = &r
+	}
+	return out
+}
+
+func formatSpecs(res config.SniperResult) string {
+	if res.Shape == "" {
+		return "-"
+	}
+	if res.OCPUs > 0 || res.MemoryInGBs > 0 {
+		return fmt.Sprintf("%s (%.0f OCPU / %.0f GB)", res.Shape, res.OCPUs, res.MemoryInGBs)
+	}
+	return res.Shape
+}
+
+func fallbackDash(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "-"
+	}
+	return s
+}
+
+func formatDurationCN(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	totalSec := int64(d.Round(time.Second) / time.Second)
+	if totalSec == 0 && d > 0 {
+		totalSec = 1
+	}
+	hours := totalSec / 3600
+	mins := (totalSec % 3600) / 60
+	secs := totalSec % 60
+	if hours > 0 {
+		return fmt.Sprintf("%d小时%d分%d秒", hours, mins, secs)
+	}
+	if mins > 0 {
+		return fmt.Sprintf("%d分%d秒", mins, secs)
+	}
+	return fmt.Sprintf("%d秒", secs)
+}

@@ -1,0 +1,788 @@
+package config
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+)
+
+const (
+	defaultListenAddr = ":8080"
+	defaultRegion     = "ap-tokyo-1"
+	defaultAPIBase    = "https://api.telegram.org"
+	defaultWeComMode  = "webhook"
+	defaultWeComUser  = "@all"
+)
+
+// Store provides thread-safe, atomically persisted access to AppConfig.
+type Store struct {
+	mu         sync.RWMutex
+	dataDir    string
+	configPath string
+	cfg        AppConfig
+}
+
+// NewStore initializes a Store rooted at dataDir, creating required subdirectories
+// and writing a default config.json if none exists yet.
+func NewStore(dataDir string) (*Store, error) {
+	dataDir = strings.TrimSpace(dataDir)
+	if dataDir == "" {
+		return nil, errors.New("dataDir must not be empty")
+	}
+
+	dirs := []struct {
+		path string
+		perm os.FileMode
+	}{
+		{dataDir, 0o750},
+		{filepath.Join(dataDir, "keys"), 0o700},
+		{filepath.Join(dataDir, "logs"), 0o750},
+	}
+	for _, d := range dirs {
+		if err := os.MkdirAll(d.path, d.perm); err != nil {
+			return nil, fmt.Errorf("create directory %s: %w", d.path, err)
+		}
+	}
+
+	s := &Store{
+		dataDir:    dataDir,
+		configPath: filepath.Join(dataDir, "config.json"),
+	}
+
+	raw, err := os.ReadFile(s.configPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("read config %s: %w", s.configPath, err)
+		}
+		cfg, err := defaultConfig(dataDir)
+		if err != nil {
+			return nil, err
+		}
+		s.cfg = cfg
+		if err := s.saveLocked(); err != nil {
+			return nil, fmt.Errorf("write initial config: %w", err)
+		}
+		return s, nil
+	}
+
+	var loaded AppConfig
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", s.configPath, err)
+	}
+
+	dirty, err := normalizeLoadedConfig(&loaded, dataDir)
+	if err != nil {
+		return nil, err
+	}
+	s.cfg = loaded
+	if dirty {
+		if err := s.saveLocked(); err != nil {
+			return nil, fmt.Errorf("persist normalized config: %w", err)
+		}
+	}
+	return s, nil
+}
+
+func defaultConfig(dataDir string) (AppConfig, error) {
+	secret, err := generateRandomHex(32)
+	if err != nil {
+		return AppConfig{}, fmt.Errorf("generate session secret: %w", err)
+	}
+
+	return AppConfig{
+		Server: ServerConfig{
+			ListenAddr: defaultListenAddr,
+		},
+		Auth: AuthConfig{
+			SessionSecret: secret,
+		},
+		OCI: OCIConfig{
+			Region:      defaultRegion,
+			KeyFilePath: filepath.Join(dataDir, "keys", "oci_api_key.pem"),
+		},
+		ActivePresetID: "arm-2c12g",
+		Presets:        starterPresets(),
+		Notify: NotifyConfig{
+			OnSuccess:      true,
+			OnFatalError:   true,
+			OnTimeout:      true,
+			HeartbeatHours: 0,
+			Telegram: TelegramConfig{
+				APIBase: defaultAPIBase,
+			},
+			WeCom: WeComConfig{
+				Mode:   defaultWeComMode,
+				ToUser: defaultWeComUser,
+			},
+		},
+	}, nil
+}
+
+func starterPresets() []Preset {
+	defaultRetry := RetryConfig{
+		MaxHours:              48,
+		MinIntervalSec:        60,
+		MaxIntervalSec:        120,
+		Max429Streak:          3,
+		Backoff429BaseSec:     900,
+		MaxNetworkErrorStreak: 5,
+	}
+
+	return []Preset{
+		{
+			ID:                  "arm-2c12g",
+			Name:                "东京 ARM 2C 12G (推荐)",
+			Description:         "Always Free 经典均衡配置，适合东京区抢机",
+			DisplayName:         "ARM",
+			Region:              defaultRegion,
+			Shape:               "VM.Standard.A1.Flex",
+			OCPUs:               2,
+			MemoryInGBs:         12,
+			BootVolumeSizeInGBs: 50,
+			AssignPublicIP:      true,
+			Retry:               defaultRetry,
+		},
+		{
+			ID:                  "arm-4c24g",
+			Name:                "ARM 4C 24G (满血)",
+			Description:         "Always Free 最大免费 ARM 规格",
+			DisplayName:         "ARM",
+			Region:              defaultRegion,
+			Shape:               "VM.Standard.A1.Flex",
+			OCPUs:               4,
+			MemoryInGBs:         24,
+			BootVolumeSizeInGBs: 50,
+			AssignPublicIP:      true,
+			Retry:               defaultRetry,
+		},
+		{
+			ID:                  "arm-1c6g",
+			Name:                "ARM 1C 6G (轻量)",
+			Description:         "更小规格，空闲碎片命中率略高",
+			DisplayName:         "ARM",
+			Region:              defaultRegion,
+			Shape:               "VM.Standard.A1.Flex",
+			OCPUs:               1,
+			MemoryInGBs:         6,
+			BootVolumeSizeInGBs: 50,
+			AssignPublicIP:      true,
+			Retry:               defaultRetry,
+		},
+	}
+}
+
+func normalizeLoadedConfig(cfg *AppConfig, dataDir string) (bool, error) {
+	dirty := false
+	if cfg.Server.ListenAddr == "" {
+		cfg.Server.ListenAddr = defaultListenAddr
+		dirty = true
+	}
+	if cfg.Auth.SessionSecret == "" {
+		secret, err := generateRandomHex(32)
+		if err != nil {
+			return false, fmt.Errorf("generate session secret: %w", err)
+		}
+		cfg.Auth.SessionSecret = secret
+		dirty = true
+	}
+	if cfg.OCI.Region == "" {
+		cfg.OCI.Region = defaultRegion
+		dirty = true
+	}
+	if cfg.OCI.KeyFilePath == "" {
+		cfg.OCI.KeyFilePath = filepath.Join(dataDir, "keys", "oci_api_key.pem")
+		dirty = true
+	}
+	if len(cfg.Presets) == 0 {
+		cfg.Presets = starterPresets()
+		cfg.ActivePresetID = cfg.Presets[0].ID
+		dirty = true
+	} else {
+		found := false
+		for _, p := range cfg.Presets {
+			if p.ID == cfg.ActivePresetID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			cfg.ActivePresetID = cfg.Presets[0].ID
+			dirty = true
+		}
+	}
+	if cfg.Notify.Telegram.APIBase == "" {
+		cfg.Notify.Telegram.APIBase = defaultAPIBase
+		dirty = true
+	}
+	if cfg.Notify.WeCom.Mode == "" {
+		cfg.Notify.WeCom.Mode = defaultWeComMode
+		dirty = true
+	}
+	if cfg.Notify.WeCom.ToUser == "" {
+		cfg.Notify.WeCom.ToUser = defaultWeComUser
+		dirty = true
+	}
+	return dirty, nil
+}
+
+// DataDir returns the store's root data directory.
+func (s *Store) DataDir() string {
+	return s.dataDir
+}
+
+// KeyFilePath returns the configured OCI private key path (or default path).
+func (s *Store) KeyFilePath() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.cfg.OCI.KeyFilePath != "" {
+		return s.cfg.OCI.KeyFilePath
+	}
+	return filepath.Join(s.dataDir, "keys", "oci_api_key.pem")
+}
+
+// LogFilePath returns the path to the persistent sniper log file.
+func (s *Store) LogFilePath() string {
+	return filepath.Join(s.dataDir, "logs", "sniper.log")
+}
+
+// IsInitialized reports whether an authentication password hash has been set.
+func (s *Store) IsInitialized() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg.Auth.PasswordHash != ""
+}
+
+// Get returns a deep copy of the full AppConfig.
+func (s *Store) Get() AppConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return cloneAppConfig(s.cfg)
+}
+
+// Sanitized returns an API-safe view of configuration with secrets masked.
+func (s *Store) Sanitized() SanitizedConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	hasKey := false
+	if s.cfg.OCI.KeyFilePath != "" {
+		if info, err := os.Stat(s.cfg.OCI.KeyFilePath); err == nil && !info.IsDir() && info.Size() > 0 {
+			hasKey = true
+		}
+	}
+
+	return SanitizedConfig{
+		OCI: SanitizedOCIConfig{
+			UserOCID:      s.cfg.OCI.UserOCID,
+			Fingerprint:   s.cfg.OCI.Fingerprint,
+			TenancyOCID:   s.cfg.OCI.TenancyOCID,
+			Region:        s.cfg.OCI.Region,
+			CompartmentID: s.cfg.OCI.CompartmentID,
+			KeyFilePath:   s.cfg.OCI.KeyFilePath,
+			HasPrivateKey: hasKey,
+			Passphrase:    maskSecret(s.cfg.OCI.Passphrase),
+			HasPassphrase: s.cfg.OCI.Passphrase != "",
+		},
+		ActivePresetID: s.cfg.ActivePresetID,
+		Presets:        clonePresets(s.cfg.Presets),
+		Notify: SanitizedNotifyConfig{
+			OnSuccess:      s.cfg.Notify.OnSuccess,
+			OnFatalError:   s.cfg.Notify.OnFatalError,
+			OnTimeout:      s.cfg.Notify.OnTimeout,
+			HeartbeatHours: s.cfg.Notify.HeartbeatHours,
+			Telegram: SanitizedTelegramConfig{
+				Enabled:     s.cfg.Notify.Telegram.Enabled,
+				BotToken:    maskSecret(s.cfg.Notify.Telegram.BotToken),
+				HasBotToken: s.cfg.Notify.Telegram.BotToken != "",
+				ChatID:      s.cfg.Notify.Telegram.ChatID,
+				APIBase:     s.cfg.Notify.Telegram.APIBase,
+				ProxyURL:    s.cfg.Notify.Telegram.ProxyURL,
+			},
+			WeCom: SanitizedWeComConfig{
+				Enabled:       s.cfg.Notify.WeCom.Enabled,
+				Mode:          s.cfg.Notify.WeCom.Mode,
+				WebhookURL:    maskWebhookURL(s.cfg.Notify.WeCom.WebhookURL),
+				HasWebhookURL: s.cfg.Notify.WeCom.WebhookURL != "",
+				CorpID:        s.cfg.Notify.WeCom.CorpID,
+				AgentID:       s.cfg.Notify.WeCom.AgentID,
+				CorpSecret:    maskSecret(s.cfg.Notify.WeCom.CorpSecret),
+				HasCorpSecret: s.cfg.Notify.WeCom.CorpSecret != "",
+				ToUser:        s.cfg.Notify.WeCom.ToUser,
+			},
+		},
+	}
+}
+
+// ActivePreset returns a deep copy of the currently active preset.
+func (s *Store) ActivePreset() (Preset, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, p := range s.cfg.Presets {
+		if p.ID == s.cfg.ActivePresetID {
+			return clonePreset(p), true
+		}
+	}
+	return Preset{}, false
+}
+
+// GetPreset returns a deep copy of the preset matching id.
+func (s *Store) GetPreset(id string) (Preset, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, p := range s.cfg.Presets {
+		if p.ID == id {
+			return clonePreset(p), true
+		}
+	}
+	return Preset{}, false
+}
+
+// UpdateAuth mutates AuthConfig via fn and atomically persists the result.
+func (s *Store) UpdateAuth(fn func(*AuthConfig) error) error {
+	if fn == nil {
+		return errors.New("update function is nil")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	prev := s.cfg.Auth
+	next := prev
+	if err := fn(&next); err != nil {
+		return err
+	}
+	s.cfg.Auth = next
+	if err := s.saveLocked(); err != nil {
+		s.cfg.Auth = prev
+		return err
+	}
+	return nil
+}
+
+// UpdateOCI updates OCI settings, preserving masked/sentinel passphrase and empty key path.
+func (s *Store) UpdateOCI(in OCIConfig) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	prev := s.cfg.OCI
+	next := OCIConfig{
+		UserOCID:      strings.TrimSpace(in.UserOCID),
+		Fingerprint:   strings.TrimSpace(in.Fingerprint),
+		TenancyOCID:   strings.TrimSpace(in.TenancyOCID),
+		Region:        strings.TrimSpace(in.Region),
+		CompartmentID: strings.TrimSpace(in.CompartmentID),
+		KeyFilePath:   strings.TrimSpace(in.KeyFilePath),
+		Passphrase:    resolveSecret(in.Passphrase, prev.Passphrase),
+	}
+	if next.KeyFilePath == "" {
+		next.KeyFilePath = prev.KeyFilePath
+		if next.KeyFilePath == "" {
+			next.KeyFilePath = filepath.Join(s.dataDir, "keys", "oci_api_key.pem")
+		}
+	}
+
+	s.cfg.OCI = next
+	if err := s.saveLocked(); err != nil {
+		s.cfg.OCI = prev
+		return err
+	}
+	return nil
+}
+
+// SavePrivateKey validates PEM bytes, writes them atomically with 0600 permissions,
+// and updates OCI.KeyFilePath in config.json.
+func (s *Store) SavePrivateKey(pemBytes []byte) (string, error) {
+	block, _ := pem.Decode(pemBytes)
+	if block == nil || len(block.Bytes) == 0 {
+		return "", errors.New("无效的 PEM 私钥内容")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	keyPath := s.cfg.OCI.KeyFilePath
+	if keyPath == "" {
+		keyPath = filepath.Join(s.dataDir, "keys", "oci_api_key.pem")
+	}
+	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
+		return "", fmt.Errorf("create key directory: %w", err)
+	}
+	if err := atomicWriteFile(keyPath, pemBytes, 0o600); err != nil {
+		return "", fmt.Errorf("write private key: %w", err)
+	}
+
+	prevPath := s.cfg.OCI.KeyFilePath
+	s.cfg.OCI.KeyFilePath = keyPath
+	if err := s.saveLocked(); err != nil {
+		s.cfg.OCI.KeyFilePath = prevPath
+		return "", err
+	}
+	return keyPath, nil
+}
+
+// ValidatePreset validates a Preset's required fields and retry constraints.
+func ValidatePreset(p Preset) error {
+	if strings.TrimSpace(p.Name) == "" {
+		return errors.New("预设名称不能为空")
+	}
+	if strings.TrimSpace(p.DisplayName) == "" {
+		return errors.New("实例显示名称不能为空")
+	}
+	if strings.TrimSpace(p.Shape) == "" {
+		return errors.New("实例规格 (Shape) 不能为空")
+	}
+	if p.BootVolumeSizeInGBs != 0 && p.BootVolumeSizeInGBs < 50 {
+		return errors.New("引导卷大小不能小于 50 GB")
+	}
+	if p.Retry.MinIntervalSec < 10 {
+		return errors.New("最小重试间隔不能小于 10 秒")
+	}
+	if p.Retry.MaxIntervalSec < p.Retry.MinIntervalSec {
+		return errors.New("最大重试间隔不能小于最小重试间隔")
+	}
+	if p.Retry.MaxHours < 0 {
+		return errors.New("最大运行时长不能为负数")
+	}
+	if p.Retry.Max429Streak < 1 {
+		return errors.New("连续 429 触发退避阈值不能小于 1")
+	}
+	if p.Retry.Backoff429BaseSec < 60 {
+		return errors.New("429 退避基础时间不能小于 60 秒")
+	}
+	if p.Retry.MaxNetworkErrorStreak < 1 {
+		return errors.New("连续网络错误上限不能小于 1")
+	}
+	return nil
+}
+
+// CreatePreset validates and appends a new preset, generating a unique ID if empty.
+func (s *Store) CreatePreset(p Preset) (Preset, error) {
+	p = clonePreset(p)
+	p.ID = strings.TrimSpace(p.ID)
+	if err := ValidatePreset(p); err != nil {
+		return Preset{}, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if p.ID == "" {
+		id, err := s.generateUniquePresetIDLocked()
+		if err != nil {
+			return Preset{}, err
+		}
+		p.ID = id
+	} else {
+		for _, existing := range s.cfg.Presets {
+			if existing.ID == p.ID {
+				return Preset{}, fmt.Errorf("预设 ID %q 已存在", p.ID)
+			}
+		}
+	}
+
+	prev := s.cfg.Presets
+	s.cfg.Presets = append(clonePresets(prev), clonePreset(p))
+	if err := s.saveLocked(); err != nil {
+		s.cfg.Presets = prev
+		return Preset{}, err
+	}
+	return clonePreset(p), nil
+}
+
+// UpdatePreset validates and replaces the preset matching id.
+func (s *Store) UpdatePreset(id string, p Preset) (Preset, error) {
+	p = clonePreset(p)
+	p.ID = id
+	if err := ValidatePreset(p); err != nil {
+		return Preset{}, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx := -1
+	for i, existing := range s.cfg.Presets {
+		if existing.ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return Preset{}, fmt.Errorf("未找到预设 %q", id)
+	}
+
+	prev := s.cfg.Presets[idx]
+	s.cfg.Presets[idx] = clonePreset(p)
+	if err := s.saveLocked(); err != nil {
+		s.cfg.Presets[idx] = prev
+		return Preset{}, err
+	}
+	return clonePreset(p), nil
+}
+
+// DeletePreset removes the preset matching id, refusing to delete the last preset.
+// If the active preset is deleted, ActivePresetID switches to the first remaining preset.
+func (s *Store) DeletePreset(id string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if len(s.cfg.Presets) <= 1 {
+		return "", errors.New("至少保留一个预设，无法删除")
+	}
+
+	idx := -1
+	for i, existing := range s.cfg.Presets {
+		if existing.ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return "", fmt.Errorf("未找到预设 %q", id)
+	}
+
+	prevPresets := s.cfg.Presets
+	prevActive := s.cfg.ActivePresetID
+
+	nextPresets := make([]Preset, 0, len(prevPresets)-1)
+	nextPresets = append(nextPresets, prevPresets[:idx]...)
+	nextPresets = append(nextPresets, prevPresets[idx+1:]...)
+
+	s.cfg.Presets = nextPresets
+	if s.cfg.ActivePresetID == id {
+		s.cfg.ActivePresetID = nextPresets[0].ID
+	}
+
+	if err := s.saveLocked(); err != nil {
+		s.cfg.Presets = prevPresets
+		s.cfg.ActivePresetID = prevActive
+		return "", err
+	}
+	return s.cfg.ActivePresetID, nil
+}
+
+// ActivatePreset switches ActivePresetID to id if it exists.
+func (s *Store) ActivatePreset(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	found := false
+	for _, existing := range s.cfg.Presets {
+		if existing.ID == id {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("未找到预设 %q", id)
+	}
+
+	prev := s.cfg.ActivePresetID
+	s.cfg.ActivePresetID = id
+	if err := s.saveLocked(); err != nil {
+		s.cfg.ActivePresetID = prev
+		return err
+	}
+	return nil
+}
+
+// ResolveNotify resolves secret sentinels/masks and normalizes default notification fields
+// against stored secrets without mutating the store.
+func (s *Store) ResolveNotify(in NotifyConfig) NotifyConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.resolveNotifyLocked(in)
+}
+
+// UpdateNotify resolves secrets, validates/normalizes defaults, and persists NotifyConfig.
+func (s *Store) UpdateNotify(in NotifyConfig) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	resolved := s.resolveNotifyLocked(in)
+	if resolved.WeCom.Mode != "webhook" && resolved.WeCom.Mode != "app" {
+		return fmt.Errorf("不支持的企业微信通知模式: %q", resolved.WeCom.Mode)
+	}
+
+	prev := s.cfg.Notify
+	s.cfg.Notify = resolved
+	if err := s.saveLocked(); err != nil {
+		s.cfg.Notify = prev
+		return err
+	}
+	return nil
+}
+
+func (s *Store) resolveNotifyLocked(in NotifyConfig) NotifyConfig {
+	out := in
+	if out.HeartbeatHours < 0 {
+		out.HeartbeatHours = 0
+	}
+
+	out.Telegram.BotToken = resolveSecret(in.Telegram.BotToken, s.cfg.Notify.Telegram.BotToken)
+	out.Telegram.ChatID = strings.TrimSpace(in.Telegram.ChatID)
+	out.Telegram.APIBase = strings.TrimRight(strings.TrimSpace(in.Telegram.APIBase), "/")
+	if out.Telegram.APIBase == "" {
+		out.Telegram.APIBase = defaultAPIBase
+	}
+	out.Telegram.ProxyURL = strings.TrimSpace(in.Telegram.ProxyURL)
+
+	out.WeCom.Mode = strings.ToLower(strings.TrimSpace(in.WeCom.Mode))
+	if out.WeCom.Mode == "" {
+		out.WeCom.Mode = defaultWeComMode
+	}
+	out.WeCom.WebhookURL = resolveSecret(in.WeCom.WebhookURL, s.cfg.Notify.WeCom.WebhookURL)
+	out.WeCom.CorpID = strings.TrimSpace(in.WeCom.CorpID)
+	out.WeCom.CorpSecret = resolveSecret(in.WeCom.CorpSecret, s.cfg.Notify.WeCom.CorpSecret)
+	out.WeCom.ToUser = strings.TrimSpace(in.WeCom.ToUser)
+	if out.WeCom.ToUser == "" {
+		out.WeCom.ToUser = defaultWeComUser
+	}
+
+	return out
+}
+
+func (s *Store) generateUniquePresetIDLocked() (string, error) {
+	for i := 0; i < 16; i++ {
+		suffix, err := generateRandomHex(4)
+		if err != nil {
+			return "", fmt.Errorf("generate preset id: %w", err)
+		}
+		candidate := "preset-" + suffix
+		collision := false
+		for _, p := range s.cfg.Presets {
+			if p.ID == candidate {
+				collision = true
+				break
+			}
+		}
+		if !collision {
+			return candidate, nil
+		}
+	}
+	return "", errors.New("failed to generate unique preset id")
+}
+
+func (s *Store) saveLocked() error {
+	data, err := json.MarshalIndent(s.cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal config: %w", err)
+	}
+	data = append(data, '\n')
+	return atomicWriteFile(s.configPath, data, 0o600)
+}
+
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp file: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp file: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("rename temp file to %s: %w", path, err)
+	}
+	cleanup = false
+	return nil
+}
+
+func resolveSecret(incoming, existing string) string {
+	switch {
+	case incoming == SecretClearSentinel:
+		return ""
+	case incoming == "", incoming == SecretKeepSentinel, strings.Contains(incoming, "****"):
+		return existing
+	default:
+		return incoming
+	}
+}
+
+func maskSecret(v string) string {
+	if v == "" {
+		return ""
+	}
+	if len(v) <= 4 {
+		return "****"
+	}
+	if len(v) <= 8 {
+		return "****" + v[len(v)-2:]
+	}
+	return v[:2] + "****" + v[len(v)-4:]
+}
+
+func maskWebhookURL(v string) string {
+	if v == "" {
+		return ""
+	}
+	if idx := strings.Index(v, "key="); idx >= 0 {
+		prefix := v[:idx+len("key=")]
+		tail := v[idx+len("key="):]
+		if len(tail) > 4 {
+			return prefix + "****" + tail[len(tail)-4:]
+		}
+		return prefix + "****"
+	}
+	return maskSecret(v)
+}
+
+func cloneAppConfig(in AppConfig) AppConfig {
+	out := in
+	out.Presets = clonePresets(in.Presets)
+	return out
+}
+
+func clonePresets(in []Preset) []Preset {
+	if in == nil {
+		return nil
+	}
+	out := make([]Preset, len(in))
+	for i, p := range in {
+		out[i] = clonePreset(p)
+	}
+	return out
+}
+
+func clonePreset(in Preset) Preset {
+	out := in
+	if in.AvailabilityDomains != nil {
+		out.AvailabilityDomains = make([]string, len(in.AvailabilityDomains))
+		copy(out.AvailabilityDomains, in.AvailabilityDomains)
+	}
+	return out
+}
+
+func generateRandomHex(numBytes int) (string, error) {
+	buf := make([]byte, numBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
