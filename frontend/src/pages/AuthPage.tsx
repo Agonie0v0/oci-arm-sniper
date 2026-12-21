@@ -1,15 +1,34 @@
 import { useState, type FormEvent } from 'react';
-import { ShieldCheck, Lock, Loader2, Cpu, ArrowRight } from 'lucide-react';
+import {
+  ShieldCheck,
+  Lock,
+  Loader2,
+  Cpu,
+  ArrowRight,
+  Eye,
+  EyeOff,
+  AlertCircle,
+} from 'lucide-react';
 import { api } from '../api/client';
+import { ThemeToggle } from '../components/ThemeToggle';
+import type { ThemeMode } from '../hooks/useTheme';
 
-interface AuthPageProps {
+export interface AuthPageProps {
   initialized: boolean;
   onAuthenticated: () => void;
+  themeMode: ThemeMode;
+  onThemeChange: (mode: ThemeMode) => void;
 }
 
-export function AuthPage({ initialized, onAuthenticated }: AuthPageProps) {
+export function AuthPage({
+  initialized,
+  onAuthenticated,
+  themeMode,
+  onThemeChange,
+}: AuthPageProps) {
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
@@ -53,66 +72,89 @@ export function AuthPage({ initialized, onAuthenticated }: AuthPageProps) {
   };
 
   return (
-    <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-slate-950 px-4 py-12">
-      {/* Subtle Background Glow */}
-      <div className="pointer-events-none absolute -top-40 left-1/2 h-[420px] w-[620px] -translate-x-1/2 rounded-full bg-indigo-600/15 blur-3xl" />
-      <div className="pointer-events-none absolute bottom-0 right-0 h-[320px] w-[320px] rounded-full bg-sky-500/10 blur-3xl" />
+    <div className="aurora-canvas relative flex min-h-screen flex-col items-center justify-center px-4 py-12">
+      {/* Top-Right Theme Switcher */}
+      <div className="fixed right-5 top-5 z-20 sm:right-7 sm:top-6">
+        <ThemeToggle mode={themeMode} onChange={onThemeChange} />
+      </div>
 
-      <div className="relative w-full max-w-md">
-        <div className="mb-8 text-center">
-          <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-indigo-500/30 bg-indigo-500/15 text-indigo-400 shadow-lg shadow-indigo-950/50">
-            <Cpu className="h-7 w-7" />
-          </div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-100">
-            OCI ARM Sniper
-          </h1>
-          <p className="mt-1.5 text-sm text-slate-400">
-            Oracle Cloud ARM 实例自动化抢机控制台
-          </p>
-        </div>
-
-        <div className="card border-slate-800/90 p-7 shadow-2xl">
-          <div className="mb-6 flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-800/90 text-indigo-400">
-              {initialized ? (
-                <Lock className="h-5 w-5" />
-              ) : (
-                <ShieldCheck className="h-5 w-5 text-emerald-400" />
-              )}
+      <div className="relative z-10 w-full max-w-md">
+        {/* Main Liquid Glass Card */}
+        <div className="glass-card p-8">
+          {/* Brand Header */}
+          <div className="mb-7 flex flex-col items-center text-center">
+            <div className="relative mb-4 flex h-14 w-14 items-center justify-center rounded-[18px] border border-white/90 bg-gradient-to-br from-indigo-500 via-indigo-500 to-sky-500 text-white shadow-[0_12px_28px_-8px_rgba(79,70,229,0.55),inset_0_1px_0_rgba(255,255,255,0.45)] dark:border-white/20 dark:shadow-[0_14px_32px_-8px_rgba(79,70,229,0.5),inset_0_1px_0_rgba(255,255,255,0.28)]">
+              <Cpu className="h-7 w-7" />
+              <span
+                className={`absolute -bottom-1 -right-1 flex h-6 w-6 items-center justify-center rounded-full border-2 border-white shadow-sm dark:border-slate-900 ${
+                  initialized
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-emerald-500 text-white'
+                }`}
+              >
+                {initialized ? (
+                  <Lock className="h-3 w-3" />
+                ) : (
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                )}
+              </span>
             </div>
-            <div>
-              <h2 className="text-base font-semibold text-slate-100">
-                {initialized ? '管理员登录' : '首次启动初始化'}
-              </h2>
-              <p className="text-xs text-slate-400">
-                {initialized
-                  ? '请输入控制台管理员密码以继续操作'
-                  : '请为当前控制台设置管理员访问密码（至少 6 位）'}
-              </p>
+
+            <div className="glass-pill mb-3 gap-1.5 px-3 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+              OCI ARM Sniper · 控制台
             </div>
+
+            <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white">
+              {initialized ? '登录 OCI Sniper' : '初始化管理员密码'}
+            </h1>
+            <p className="mt-1.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+              {initialized
+                ? '请输入控制台管理员密码以管理抢机任务与云端配置'
+                : '首次启动请设置管理员访问密码（至少 6 位字符）'}
+            </p>
           </div>
 
+          {/* Auth Form */}
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
-              <label className="label-base">
+              <label htmlFor="auth-password" className="label-base">
                 {initialized ? '管理员密码' : '设置管理员密码'}
               </label>
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="input-base py-2.5"
-                placeholder={initialized ? '输入管理员密码' : '至少 6 位字符'}
-                autoFocus
-                autoComplete={initialized ? 'current-password' : 'new-password'}
-              />
+              <div className="relative">
+                <input
+                  id="auth-password"
+                  type={showPassword ? 'text' : 'password'}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="input-base py-2.5 pr-10"
+                  placeholder={initialized ? '请输入管理员密码' : '至少 6 位字符'}
+                  autoFocus
+                  autoComplete={initialized ? 'current-password' : 'new-password'}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-lg p-1 text-slate-400 transition-colors hover:bg-slate-200/60 hover:text-slate-700 dark:text-slate-500 dark:hover:bg-white/10 dark:hover:text-slate-200"
+                  aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                >
+                  {showPassword ? (
+                    <EyeOff className="h-4 w-4" />
+                  ) : (
+                    <Eye className="h-4 w-4" />
+                  )}
+                </button>
+              </div>
             </div>
 
             {!initialized && (
               <div>
-                <label className="label-base">确认密码</label>
+                <label htmlFor="auth-confirm-password" className="label-base">
+                  确认管理员密码
+                </label>
                 <input
-                  type="password"
+                  id="auth-confirm-password"
+                  type={showPassword ? 'text' : 'password'}
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
                   className="input-base py-2.5"
@@ -123,15 +165,19 @@ export function AuthPage({ initialized, onAuthenticated }: AuthPageProps) {
             )}
 
             {error && (
-              <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300">
-                {error}
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-2xl border border-rose-300/80 bg-rose-50/90 px-3.5 py-2.5 text-xs text-rose-700 dark:border-rose-400/30 dark:bg-rose-500/15 dark:text-rose-200"
+              >
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-500 dark:text-rose-300" />
+                <span className="leading-relaxed">{error}</span>
               </div>
             )}
 
             <button
               type="submit"
               disabled={submitting}
-              className="btn-primary mt-2 w-full py-2.5"
+              className="btn-primary mt-2 w-full py-2.5 text-sm font-semibold"
             >
               {submitting ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -141,11 +187,13 @@ export function AuthPage({ initialized, onAuthenticated }: AuthPageProps) {
               {initialized ? '登录控制台' : '完成初始化并进入'}
             </button>
           </form>
-        </div>
 
-        <p className="mt-6 text-center text-xs text-slate-500">
-          凭据与私钥均保存在本地服务端，所有请求通过会话 Cookie 鉴权
-        </p>
+          {/* Security Footer Note */}
+          <div className="mt-6 flex items-center justify-center gap-1.5 border-t border-slate-200/75 pt-4 text-center text-[11px] text-slate-500 dark:border-white/[0.08] dark:text-slate-400">
+            <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
+            <span>凭据与私钥均本地加密保存，请求经由会话 Cookie 鉴权</span>
+          </div>
+        </div>
       </div>
     </div>
   );

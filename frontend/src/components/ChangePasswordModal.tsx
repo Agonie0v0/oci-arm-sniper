@@ -59,18 +59,18 @@ export function ChangePasswordModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-      <div className="card w-full max-w-md border-slate-700/80 p-6 shadow-2xl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-md dark:bg-black/65">
+      <div className="glass-card w-full max-w-md border-white/90 bg-white/90 p-6 shadow-dock dark:border-white/15 dark:bg-slate-900/85 dark:shadow-dock-dark">
         <div className="mb-5 flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-500/15 text-indigo-400">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-indigo-500/[0.12] text-indigo-600 dark:bg-indigo-400/15 dark:text-indigo-300">
               <KeyRound className="h-5 w-5" />
             </div>
             <div>
-              <h3 className="text-base font-semibold text-slate-100">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
                 修改管理员密码
               </h3>
-              <p className="text-xs text-slate-400">
+              <p className="text-xs text-slate-500 dark:text-slate-400">
                 更新控制台访问凭据（至少 6 位）
               </p>
             </div>
@@ -78,7 +78,8 @@ export function ChangePasswordModal({
           <button
             type="button"
             onClick={resetAndClose}
-            className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-slate-800 hover:text-slate-100"
+            className="rounded-xl p-1.5 text-slate-400 transition-colors hover:bg-slate-900/5 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-white/10 dark:hover:text-slate-100"
+            aria-label="关闭窗口"
           >
             <X className="h-4 w-4" />
           </button>
@@ -120,7 +121,7 @@ export function ChangePasswordModal({
           </div>
 
           {error && (
-            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+            <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:border-rose-400/35 dark:bg-rose-500/15 dark:text-rose-200">
               {error}
             </div>
           )}

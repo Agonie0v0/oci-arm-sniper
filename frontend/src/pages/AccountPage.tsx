@@ -11,6 +11,7 @@ import {
   Server,
   Trash2,
   Wand2,
+  ShieldCheck,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type { OciTestResult, SanitizedConfig } from '../types/api';
@@ -29,15 +30,15 @@ const CLEAR_TOKEN = '__CLEAR__';
 function lifecycleBadge(state: string): string {
   const upper = (state || '').toUpperCase();
   if (upper === 'RUNNING') {
-    return 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300';
+    return 'border-emerald-200/90 bg-emerald-50/90 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300';
   }
   if (upper === 'PROVISIONING' || upper === 'STARTING') {
-    return 'border-indigo-500/40 bg-indigo-500/15 text-indigo-300';
+    return 'border-indigo-200/90 bg-indigo-50/90 text-indigo-700 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300';
   }
   if (upper === 'STOPPED' || upper === 'STOPPING') {
-    return 'border-amber-500/40 bg-amber-500/15 text-amber-300';
+    return 'border-amber-200/90 bg-amber-50/90 text-amber-700 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300';
   }
-  return 'border-slate-700 bg-slate-800 text-slate-300';
+  return 'border-slate-200/90 bg-slate-100/80 text-slate-600 dark:border-white/10 dark:bg-white/[0.06] dark:text-slate-300';
 }
 
 export function AccountPage({
@@ -163,14 +164,15 @@ export function AccountPage({
     setTesting(true);
     try {
       const res = await api.testOci();
+      const instances = res.instances ?? [];
       setTestResult({
         ...res,
-        instances: res.instances ?? [],
+        instances,
       });
       onToast(
         'success',
         `连接成功：${res.tenancy_name}`,
-        `区域 ${res.region}，共检测到 ${res.instances.length} 台实例`
+        `区域 ${res.region}，共检测到 ${instances.length} 台实例`
       );
     } catch (err) {
       onToast('error', 'OCI 连接测试失败', err instanceof Error ? err.message : undefined);
@@ -181,18 +183,27 @@ export function AccountPage({
 
   const hasPrivateKey = Boolean(config?.oci.has_private_key);
   const hasPassphrase = Boolean(config?.oci.has_passphrase);
+  const testInstances = testResult?.instances ?? [];
 
   return (
     <div className="space-y-5">
       {/* Smart Paste Box */}
-      <div className="card p-5">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <FileText className="h-4 w-4 text-indigo-400" />
-            <h2 className="text-sm font-semibold text-slate-100">
-              智能解析 OCI 配置文件 (~/.oci/config)
-            </h2>
+      <div className="glass-card p-5">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-indigo-200/80 bg-indigo-50/90 text-indigo-600 dark:border-indigo-400/20 dark:bg-indigo-500/15 dark:text-indigo-300">
+              <FileText className="h-4 w-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                智能解析 OCI 配置文件 (~/.oci/config)
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                粘贴控制台生成的配置文本，自动提取 User、Fingerprint、Tenancy 与 Region
+              </p>
+            </div>
           </div>
+
           <button
             type="button"
             onClick={handleParseConfig}
@@ -208,23 +219,36 @@ export function AccountPage({
           </button>
         </div>
 
-        <textarea
-          value={rawConfig}
-          onChange={(e) => setRawConfig(e.target.value)}
-          rows={5}
-          placeholder={`将 OCI 控制台生成的配置文件预览直接粘贴到此处，例如：\n[DEFAULT]\nuser=ocid1.user.oc1..xxxx\nfingerprint=aa:bb:cc:...\ntenancy=ocid1.tenancy.oc1..xxxx\nregion=ap-tokyo-1\nkey_file=<path to your private keyfile>`}
-          className="input-base font-mono text-xs"
-        />
+        <div className="glass-inset p-4">
+          <textarea
+            value={rawConfig}
+            onChange={(e) => setRawConfig(e.target.value)}
+            rows={5}
+            placeholder={`将 OCI 控制台生成的配置文件预览直接粘贴到此处，例如：\n[DEFAULT]\nuser=ocid1.user.oc1..xxxx\nfingerprint=aa:bb:cc:...\ntenancy=ocid1.tenancy.oc1..xxxx\nregion=ap-tokyo-1\nkey_file=<path to your private keyfile>`}
+            className="input-base font-mono text-xs leading-relaxed"
+          />
+        </div>
       </div>
 
       {/* Main Grid: Credentials Form + Private Key Upload */}
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
         {/* OCI Credentials Form */}
-        <div className="card p-5 xl:col-span-7">
-          <div className="mb-4 flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-slate-100">
-              OCI API 凭据参数
-            </h2>
+        <div className="glass-card p-5 xl:col-span-7">
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-slate-200/70 pb-4 dark:border-white/10">
+            <div className="flex items-center gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-indigo-200/80 bg-indigo-50/90 text-indigo-600 dark:border-indigo-400/20 dark:bg-indigo-500/15 dark:text-indigo-300">
+                <ShieldCheck className="h-4 w-4" />
+              </div>
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  OCI API 凭据参数
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  配置身份 OCID、公钥指纹与默认工作区域
+                </p>
+              </div>
+            </div>
+
             <button
               type="button"
               onClick={handleSaveOci}
@@ -308,14 +332,14 @@ export function AccountPage({
               </div>
             </div>
 
-            <div>
-              <div className="mb-1.5 flex items-center justify-between">
-                <label className="text-xs font-medium text-slate-300">
+            <div className="glass-inset p-4">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
                   私钥密码短语 Passphrase（仅加密私钥需要）
                 </label>
                 {hasPassphrase && !clearPassphrase && (
                   <div className="flex items-center gap-2">
-                    <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-300">
+                    <span className="inline-flex items-center rounded-full border border-emerald-200/90 bg-emerald-50/90 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300">
                       已保存
                     </span>
                     <button
@@ -324,7 +348,7 @@ export function AccountPage({
                         setClearPassphrase(true);
                         setPassphraseInput('');
                       }}
-                      className="inline-flex items-center gap-1 text-[11px] text-rose-400 hover:text-rose-300"
+                      className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium text-rose-600 transition-colors hover:bg-rose-50 hover:text-rose-700 dark:text-rose-400 dark:hover:bg-rose-500/15 dark:hover:text-rose-300"
                     >
                       <Trash2 className="h-3 w-3" />
                       清除
@@ -335,7 +359,7 @@ export function AccountPage({
                   <button
                     type="button"
                     onClick={() => setClearPassphrase(false)}
-                    className="text-[11px] text-indigo-400 hover:text-indigo-300"
+                    className="rounded-full px-2 py-0.5 text-[11px] font-medium text-indigo-600 transition-colors hover:bg-indigo-50 hover:text-indigo-700 dark:text-indigo-400 dark:hover:bg-indigo-500/15 dark:hover:text-indigo-300"
                   >
                     撤销清除（保留原值）
                   </button>
@@ -361,63 +385,74 @@ export function AccountPage({
         </div>
 
         {/* Private Key Upload Card */}
-        <div className="card flex flex-col justify-between p-5 xl:col-span-5">
+        <div className="glass-card flex flex-col justify-between p-5 xl:col-span-5">
           <div>
-            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <KeyRound className="h-4 w-4 text-indigo-400" />
-                <h2 className="text-sm font-semibold text-slate-100">
-                  API 私钥 (.pem)
-                </h2>
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/70 pb-4 dark:border-white/10">
+              <div className="flex items-center gap-3">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-violet-200/80 bg-violet-50/90 text-violet-600 dark:border-violet-400/20 dark:bg-violet-500/15 dark:text-violet-300">
+                  <KeyRound className="h-4 w-4" />
+                </div>
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    API 私钥 (.pem)
+                  </h2>
+                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    支持本地文件导入或直接粘贴
+                  </p>
+                </div>
               </div>
+
               {hasPrivateKey ? (
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 text-xs font-medium text-emerald-300">
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200/90 bg-emerald-50/90 px-2.5 py-1 text-xs font-medium text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300">
                   <CheckCircle2 className="h-3.5 w-3.5" />
                   已配置私钥 (0600)
                 </span>
               ) : (
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 text-xs font-medium text-amber-300">
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-200/90 bg-amber-50/90 px-2.5 py-1 text-xs font-medium text-amber-700 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300">
                   <AlertCircle className="h-3.5 w-3.5" />
                   未上传私钥
                 </span>
               )}
             </div>
 
-            {config?.oci.key_file_path && (
-              <div className="mb-3 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 font-mono text-[11px] text-slate-400">
-                服务端路径：{config.oci.key_file_path}
+            <div className="glass-inset space-y-3 p-4">
+              {config?.oci.key_file_path && (
+                <div className="rounded-xl border border-slate-200/80 bg-white/75 px-3 py-2 font-mono text-[11px] text-slate-600 dark:border-white/10 dark:bg-slate-950/50 dark:text-slate-300">
+                  <span className="text-slate-400 dark:text-slate-500">服务端路径：</span>
+                  <span className="break-all">{config.oci.key_file_path}</span>
+                </div>
+              )}
+
+              <div className="flex items-center gap-2">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".pem,.key,.txt"
+                  onChange={handleSelectPemFile}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="btn-secondary w-full py-2 text-xs"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  选择本地 .pem 私钥文件
+                </button>
               </div>
-            )}
 
-            <div className="mb-3 flex items-center gap-2">
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".pem,.key,.txt"
-                onChange={handleSelectPemFile}
-                className="hidden"
+              <textarea
+                value={privateKeyPem}
+                onChange={(e) => setPrivateKeyPem(e.target.value)}
+                rows={7}
+                placeholder={`-----BEGIN PRIVATE KEY-----\n在此粘贴 PEM 格式私钥内容，或点击上方按钮从本地文件加载...\n-----END PRIVATE KEY-----`}
+                className="input-base font-mono text-xs leading-relaxed"
               />
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="btn-secondary w-full py-2 text-xs"
-              >
-                <Upload className="h-3.5 w-3.5" />
-                选择本地 .pem 私钥文件
-              </button>
             </div>
-
-            <textarea
-              value={privateKeyPem}
-              onChange={(e) => setPrivateKeyPem(e.target.value)}
-              rows={7}
-              placeholder={`-----BEGIN PRIVATE KEY-----\n在此粘贴 PEM 格式私钥内容，或点击上方按钮从本地文件加载...\n-----END PRIVATE KEY-----`}
-              className="input-base font-mono text-xs"
-            />
           </div>
 
-          <div className="mt-4 flex items-center justify-between gap-2">
-            <span className="text-[11px] text-slate-500">
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 pt-1">
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
               私钥上传后将以 0600 权限落盘，不回显明文
             </span>
             <button
@@ -438,17 +473,22 @@ export function AccountPage({
       </div>
 
       {/* Test Connection & Existing Instances Table */}
-      <div className="card p-5">
+      <div className="glass-card p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="flex items-center gap-2 text-sm font-semibold text-slate-100">
-              <Server className="h-4 w-4 text-indigo-400" />
-              凭据连通性测试与现有实例列表
-            </h2>
-            <p className="mt-0.5 text-xs text-slate-400">
-              验证当前已保存的 OCI 凭据与私钥是否能正常访问 Tenancy 并拉取实例列表
-            </p>
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-emerald-200/80 bg-emerald-50/90 text-emerald-600 dark:border-emerald-400/20 dark:bg-emerald-500/15 dark:text-emerald-300">
+              <Server className="h-4 w-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                凭据连通性测试与现有实例列表
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                验证当前已保存的 OCI 凭据与私钥是否能正常访问 Tenancy 并拉取实例列表
+              </p>
+            </div>
           </div>
+
           <button
             type="button"
             onClick={handleTestConnection}
@@ -465,80 +505,89 @@ export function AccountPage({
         </div>
 
         {testResult && (
-          <div className="mt-4 space-y-4">
-            <div className="flex flex-wrap items-center gap-4 rounded-lg border border-emerald-500/30 bg-emerald-950/20 px-4 py-3 text-xs">
-              <div className="flex items-center gap-2 text-emerald-300">
-                <CheckCircle2 className="h-4 w-4" />
-                <span className="font-medium">连接验证通过</span>
-              </div>
-              <span className="text-slate-300">
+          <div className="mt-5 space-y-4">
+            <div className="glass-inset flex flex-wrap items-center gap-x-5 gap-y-2.5 p-4 text-xs">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200/90 bg-emerald-50/90 px-2.5 py-1 font-medium text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300">
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                连接验证通过
+              </span>
+
+              <span className="text-slate-600 dark:text-slate-300">
                 Tenancy 名称：
-                <strong className="font-semibold text-slate-100">
+                <strong className="font-semibold text-slate-900 dark:text-slate-100">
                   {testResult.tenancy_name}
                 </strong>
               </span>
-              <span className="text-slate-300">
+
+              <span className="text-slate-600 dark:text-slate-300">
                 Region：
-                <code className="font-mono text-indigo-300">
+                <code className="ml-1 rounded-md border border-indigo-200/70 bg-indigo-50/80 px-1.5 py-0.5 font-mono text-indigo-700 dark:border-indigo-400/20 dark:bg-indigo-500/15 dark:text-indigo-300">
                   {testResult.region}
                 </code>
               </span>
-              <span className="text-slate-300">
+
+              <span className="text-slate-600 dark:text-slate-300">
                 实例数量：
-                <strong className="font-mono text-slate-100">
-                  {testResult.instances.length}
+                <strong className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                  {testInstances.length}
                 </strong>
               </span>
             </div>
 
-            <div className="overflow-x-auto rounded-lg border border-slate-800">
+            <div className="overflow-x-auto rounded-[18px] border border-slate-200/70 bg-white/60 backdrop-blur-md dark:border-white/10 dark:bg-slate-950/35">
               <table className="w-full text-left text-xs">
-                <thead className="border-b border-slate-800 bg-slate-950/80 text-slate-400">
+                <thead className="border-b border-slate-200/70 bg-slate-100/70 text-slate-500 dark:border-white/10 dark:bg-white/[0.04] dark:text-slate-400">
                   <tr>
-                    <th className="px-3.5 py-2.5 font-medium">实例名称</th>
-                    <th className="px-3.5 py-2.5 font-medium">状态</th>
-                    <th className="px-3.5 py-2.5 font-medium">规格 (Shape)</th>
-                    <th className="px-3.5 py-2.5 font-medium">可用域 (AD)</th>
-                    <th className="px-3.5 py-2.5 font-medium">公网 IP</th>
-                    <th className="px-3.5 py-2.5 font-medium">内网 IP</th>
+                    <th className="px-4 py-3 font-medium">实例名称</th>
+                    <th className="px-4 py-3 font-medium">状态</th>
+                    <th className="px-4 py-3 font-medium">规格 (Shape)</th>
+                    <th className="px-4 py-3 font-medium">可用域 (AD)</th>
+                    <th className="px-4 py-3 font-medium">公网 IP</th>
+                    <th className="px-4 py-3 font-medium">内网 IP</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800/80 bg-slate-900/40">
-                  {testResult.instances.length === 0 ? (
+                <tbody className="divide-y divide-slate-200/70 dark:divide-white/10">
+                  {testInstances.length === 0 ? (
                     <tr>
                       <td
                         colSpan={6}
-                        className="px-4 py-8 text-center text-slate-500"
+                        className="px-4 py-9 text-center text-slate-500 dark:text-slate-400"
                       >
                         当前区域下暂无已创建的计算实例
                       </td>
                     </tr>
                   ) : (
-                    testResult.instances.map((inst) => (
+                    testInstances.map((inst) => (
                       <tr
                         key={inst.id}
-                        className="transition-colors hover:bg-slate-800/40"
+                        className="transition-colors hover:bg-white/80 dark:hover:bg-white/[0.04]"
                       >
-                        <td className="px-3.5 py-2.5 font-medium text-slate-100">
+                        <td className="px-4 py-3 font-medium text-slate-900 dark:text-slate-100">
                           {inst.display_name}
                         </td>
-                        <td className="px-3.5 py-2.5">
+                        <td className="px-4 py-3">
                           <span
-                            className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium ${lifecycleBadge(inst.lifecycle_state)}`}
+                            className={`inline-flex rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${lifecycleBadge(inst.lifecycle_state)}`}
                           >
                             {inst.lifecycle_state}
                           </span>
                         </td>
-                        <td className="px-3.5 py-2.5 font-mono text-slate-300">
+                        <td className="px-4 py-3 font-mono text-slate-700 dark:text-slate-300">
                           {inst.shape}
                         </td>
-                        <td className="px-3.5 py-2.5 font-mono text-slate-400">
+                        <td className="px-4 py-3 font-mono text-slate-500 dark:text-slate-400">
                           {inst.availability_domain}
                         </td>
-                        <td className="px-3.5 py-2.5 font-mono text-emerald-300">
-                          {inst.public_ip || '—'}
+                        <td className="px-4 py-3 font-mono">
+                          {inst.public_ip ? (
+                            <span className="font-medium text-emerald-700 dark:text-emerald-300">
+                              {inst.public_ip}
+                            </span>
+                          ) : (
+                            <span className="text-slate-400 dark:text-slate-500">—</span>
+                          )}
                         </td>
-                        <td className="px-3.5 py-2.5 font-mono text-slate-400">
+                        <td className="px-4 py-3 font-mono text-slate-600 dark:text-slate-400">
                           {inst.private_ip || '—'}
                         </td>
                       </tr>

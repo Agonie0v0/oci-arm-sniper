@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Plus,
   Copy,
@@ -19,6 +19,10 @@ import {
   Check,
   AlertTriangle,
   X,
+  SlidersHorizontal,
+  Layers,
+  Network,
+  Disc3,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
@@ -41,8 +45,9 @@ import {
   formatShortDate,
 } from '../utils/format';
 
-interface PresetsPageProps {
+export interface PresetsPageProps {
   config: SanitizedConfig | null;
+  createNewSignal?: number;
   onRefreshConfig: () => Promise<void>;
   onToast: (kind: ToastKind, title: string, detail?: string) => void;
 }
@@ -56,25 +61,60 @@ const OS_FILTERS: Array<{ value: OsFilter; label: string }> = [
   { value: 'Debian', label: 'Debian' },
 ];
 
+const OPTION_CLASS =
+  'bg-white text-slate-800 dark:bg-slate-900 dark:text-slate-100';
+
 function clonePreset(p: Preset): Preset {
   return {
     ...p,
-    availability_domains: [...(p.availability_domains || [])],
-    retry: { ...p.retry },
+    availability_domains: [...(p.availability_domains ?? [])],
+    retry: {
+      max_hours: p.retry?.max_hours ?? 72,
+      min_interval_sec: p.retry?.min_interval_sec ?? 60,
+      max_interval_sec: p.retry?.max_interval_sec ?? 120,
+      max_429_streak: p.retry?.max_429_streak ?? 6,
+      backoff_429_base_sec: p.retry?.backoff_429_base_sec ?? 300,
+      max_network_error_streak: p.retry?.max_network_error_streak ?? 10,
+    },
   };
+}
+
+function serializePreset(p: Preset): string {
+  return JSON.stringify({
+    name: p.name,
+    description: p.description,
+    display_name: p.display_name,
+    region: p.region,
+    availability_domains: p.availability_domains ?? [],
+    fault_domain: p.fault_domain,
+    shape: p.shape,
+    ocpus: p.ocpus,
+    memory_in_gbs: p.memory_in_gbs,
+    boot_volume_size_in_gbs: p.boot_volume_size_in_gbs,
+    subnet_id: p.subnet_id,
+    image_id: p.image_id,
+    assign_public_ip: p.assign_public_ip,
+    ssh_public_key: p.ssh_public_key,
+    retry: p.retry,
+  });
 }
 
 export function PresetsPage({
   config,
+  createNewSignal,
   onRefreshConfig,
   onToast,
 }: PresetsPageProps) {
-  const presets = config?.presets ?? [];
+  const presets = useMemo(() => config?.presets ?? [], [config?.presets]);
   const activePresetId = config?.active_preset_id ?? '';
-  const defaultRegion = config?.oci.region || 'ap-tokyo-1';
+  const defaultRegion = config?.oci?.region || 'ap-tokyo-1';
+  const defaultRegionRef = useRef(defaultRegion);
+  defaultRegionRef.current = defaultRegion;
 
   const [selectedId, setSelectedId] = useState<string>('');
-  const [isCreatingNew, setIsCreatingNew] = useState(false);
+  const [isCreatingNew, setIsCreatingNew] = useState<boolean>(() =>
+    Boolean(createNewSignal && createNewSignal > 0)
+  );
   const [draft, setDraft] = useState<Preset>(() =>
     createEmptyPreset(defaultRegion)
   );
@@ -99,7 +139,32 @@ export function PresetsPage({
   const [saving, setSaving] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  // Sync initial selection when config loads
+  const selectedPreset = useMemo(
+    () => presets.find((p) => p.id === selectedId) ?? null,
+    [presets, selectedId]
+  );
+
+  const isDirty = useMemo(() => {
+    if (isCreatingNew) return true;
+    if (!selectedPreset) return false;
+    return serializePreset(draft) !== serializePreset(selectedPreset);
+  }, [draft, isCreatingNew, selectedPreset]);
+
+  // Respond to external "+ 添加方案" signal from sidebar
+  useEffect(() => {
+    if (createNewSignal && createNewSignal > 0) {
+      setIsCreatingNew(true);
+      setSelectedId('');
+      const empty = createEmptyPreset(defaultRegionRef.current);
+      setDraft(empty);
+      setGeneratedKeyPair(null);
+      setCustomRegionMode(
+        !COMMON_OCI_REGIONS.some((r) => r.code === empty.region)
+      );
+    }
+  }, [createNewSignal]);
+
+  // Sync initial selection when config loads or selected preset was removed
   useEffect(() => {
     if (!config) return;
     if (isCreatingNew) return;
@@ -112,14 +177,50 @@ export function PresetsPage({
       setSelectedId(target.id);
       setDraft(clonePreset(target));
       setCustomRegionMode(
-        !COMMON_OCI_REGIONS.some((r) => r.code === target.region)
+        Boolean(target.region) &&
+          !COMMON_OCI_REGIONS.some((r) => r.code === target.region)
       );
     } else {
       setIsCreatingNew(true);
       setSelectedId('');
-      setDraft(createEmptyPreset(defaultRegion));
+      const empty = createEmptyPreset(defaultRegion);
+      setDraft(empty);
+      setCustomRegionMode(
+        !COMMON_OCI_REGIONS.some((r) => r.code === empty.region)
+      );
     }
-  }, [config, presets, activePresetId, selectedId, isCreatingNew, defaultRegion]);
+  }, [
+    config,
+    presets,
+    activePresetId,
+    selectedId,
+    isCreatingNew,
+    defaultRegion,
+  ]);
+
+  // Follow external active preset change (e.g. sidebar click) when editor has no unsaved changes
+  const prevActiveIdRef = useRef<string>(activePresetId);
+  useEffect(() => {
+    if (
+      activePresetId &&
+      prevActiveIdRef.current &&
+      activePresetId !== prevActiveIdRef.current &&
+      !isCreatingNew &&
+      !isDirty
+    ) {
+      const nextPreset = presets.find((p) => p.id === activePresetId);
+      if (nextPreset) {
+        setSelectedId(nextPreset.id);
+        setDraft(clonePreset(nextPreset));
+        setGeneratedKeyPair(null);
+        setCustomRegionMode(
+          Boolean(nextPreset.region) &&
+            !COMMON_OCI_REGIONS.some((r) => r.code === nextPreset.region)
+        );
+      }
+    }
+    prevActiveIdRef.current = activePresetId;
+  }, [activePresetId, presets, isCreatingNew, isDirty]);
 
   const selectPreset = (preset: Preset) => {
     setIsCreatingNew(false);
@@ -151,6 +252,10 @@ export function PresetsPage({
     copy.name = `${preset.name} (副本)`;
     setDraft(copy);
     setGeneratedKeyPair(null);
+    setCustomRegionMode(
+      Boolean(copy.region) &&
+        !COMMON_OCI_REGIONS.some((r) => r.code === copy.region)
+    );
     onToast('info', '已复制方案到编辑器', '修改参数后点击「保存方案」创建');
   };
 
@@ -168,7 +273,11 @@ export function PresetsPage({
       await onRefreshConfig();
       onToast('success', `已删除方案「${preset.name}」`);
     } catch (err) {
-      onToast('error', '删除方案失败', err instanceof Error ? err.message : undefined);
+      onToast(
+        'error',
+        '删除方案失败',
+        err instanceof Error ? err.message : undefined
+      );
     } finally {
       setBusyId(null);
     }
@@ -186,7 +295,11 @@ export function PresetsPage({
         res.restarted ? '运行中的抢机任务已热重启应用新方案' : undefined
       );
     } catch (err) {
-      onToast('error', '切换激活方案失败', err instanceof Error ? err.message : undefined);
+      onToast(
+        'error',
+        '切换激活方案失败',
+        err instanceof Error ? err.message : undefined
+      );
     } finally {
       setBusyId(null);
     }
@@ -200,12 +313,13 @@ export function PresetsPage({
         shape: draft.shape.trim() || undefined,
       });
       const ads = res.availability_domains ?? [];
+      const fds = res.fault_domains ?? [];
       const subnets = res.subnets ?? [];
       const images = res.images ?? [];
       setDiscovered({
         ...res,
         availability_domains: ads,
-        fault_domains: res.fault_domains ?? [],
+        fault_domains: fds,
         subnets,
         images,
         instances: res.instances ?? [],
@@ -231,7 +345,7 @@ export function PresetsPage({
             (b.time_created || '').localeCompare(a.time_created || '')
           );
           const ubuntu = sorted.find((img) =>
-            img.operating_system.toLowerCase().includes('ubuntu')
+            (img.operating_system || '').toLowerCase().includes('ubuntu')
           );
           next.image_id = (ubuntu ?? sorted[0]).id;
         }
@@ -240,11 +354,15 @@ export function PresetsPage({
 
       onToast(
         'success',
-        `云端资源探测完成 (${res.region})`,
+        `云端资源拉取完成 (${res.region})`,
         `发现 ${ads.length} 个 AD、${subnets.length} 个 Subnet、${images.length} 个镜像`
       );
     } catch (err) {
-      onToast('error', '云端资源探测失败', err instanceof Error ? err.message : undefined);
+      onToast(
+        'error',
+        '拉取云端资源失败',
+        err instanceof Error ? err.message : undefined
+      );
     } finally {
       setDiscovering(false);
     }
@@ -262,7 +380,11 @@ export function PresetsPage({
         '公钥已自动填入，请立即下载并妥善保存私钥 .pem 文件'
       );
     } catch (err) {
-      onToast('error', '生成 SSH 密钥对失败', err instanceof Error ? err.message : undefined);
+      onToast(
+        'error',
+        '生成 SSH 密钥对失败',
+        err instanceof Error ? err.message : undefined
+      );
     } finally {
       setGeneratingSsh(false);
     }
@@ -286,6 +408,7 @@ export function PresetsPage({
         description: draft.description.trim(),
         display_name: draft.display_name.trim() || 'oci-arm-node',
         region: draft.region.trim(),
+        availability_domains: [...(draft.availability_domains ?? [])],
         shape: draft.shape.trim() || 'VM.Standard.A1.Flex',
         ocpus: Number(draft.ocpus) || 1,
         memory_in_gbs: Number(draft.memory_in_gbs) || 1,
@@ -322,7 +445,11 @@ export function PresetsPage({
         );
       }
     } catch (err) {
-      onToast('error', '保存方案失败', err instanceof Error ? err.message : undefined);
+      onToast(
+        'error',
+        '保存方案失败',
+        err instanceof Error ? err.message : undefined
+      );
     } finally {
       setSaving(false);
     }
@@ -330,54 +457,89 @@ export function PresetsPage({
 
   const handleReset = () => {
     if (isCreatingNew) {
-      setDraft(createEmptyPreset(defaultRegion));
+      const empty = createEmptyPreset(defaultRegion);
+      setDraft(empty);
+      setCustomRegionMode(
+        !COMMON_OCI_REGIONS.some((r) => r.code === empty.region)
+      );
+      onToast('info', '已重置新建表单');
       return;
     }
     const orig = presets.find((p) => p.id === selectedId);
     if (orig) {
       setDraft(clonePreset(orig));
+      setCustomRegionMode(
+        Boolean(orig.region) &&
+          !COMMON_OCI_REGIONS.some((r) => r.code === orig.region)
+      );
       onToast('info', '已还原未保存的修改');
     }
   };
 
+  // Safe array derivations
+  const draftAds = useMemo(
+    () => draft.availability_domains ?? [],
+    [draft.availability_domains]
+  );
+  const discoveredAds = useMemo(
+    () => discovered?.availability_domains ?? [],
+    [discovered]
+  );
+  const discoveredSubnets = useMemo(
+    () => discovered?.subnets ?? [],
+    [discovered]
+  );
+  const discoveredImages = useMemo(
+    () => discovered?.images ?? [],
+    [discovered]
+  );
+
   // Merged AD options (discovered + already chosen)
   const allAdOptions = useMemo(() => {
     const set = new Set<string>();
-    discovered?.availability_domains.forEach((ad) => set.add(ad));
-    draft.availability_domains.forEach((ad) => set.add(ad));
+    discoveredAds.forEach((ad) => set.add(ad));
+    draftAds.forEach((ad) => set.add(ad));
     return Array.from(set);
-  }, [discovered, draft.availability_domains]);
+  }, [discoveredAds, draftAds]);
 
   const faultDomainOptions = useMemo(() => {
-    if (discovered && discovered.fault_domains.length > 0) {
-      return discovered.fault_domains;
-    }
-    return DEFAULT_FAULT_DOMAINS;
+    const fds = discovered?.fault_domains ?? [];
+    return fds.length > 0 ? fds : DEFAULT_FAULT_DOMAINS;
   }, [discovered]);
 
   // Filtered & sorted images (newest first)
   const filteredImages = useMemo(() => {
-    const raw = discovered?.images ?? [];
-    const sorted = [...raw].sort((a, b) =>
+    const sorted = [...discoveredImages].sort((a, b) =>
       (b.time_created || '').localeCompare(a.time_created || '')
     );
     if (osFilter === 'ALL') return sorted;
     const kw = osFilter.toLowerCase();
     return sorted.filter(
       (img) =>
-        img.operating_system.toLowerCase().includes(kw) ||
-        img.display_name.toLowerCase().includes(kw)
+        (img.operating_system || '').toLowerCase().includes(kw) ||
+        (img.display_name || '').toLowerCase().includes(kw)
     );
-  }, [discovered, osFilter]);
+  }, [discoveredImages, osFilter]);
+
+  const selectedSubnetObj = useMemo(
+    () => discoveredSubnets.find((s) => s.id === draft.subnet_id) ?? null,
+    [discoveredSubnets, draft.subnet_id]
+  );
+
+  const selectedImageObj = useMemo(
+    () => discoveredImages.find((img) => img.id === draft.image_id) ?? null,
+    [discoveredImages, draft.image_id]
+  );
 
   const toggleAd = (ad: string) => {
     setDraft((prev) => {
-      const exists = prev.availability_domains.includes(ad);
+      const current = prev.availability_domains ?? [];
+      const exists = current.includes(ad);
       return {
         ...prev,
         availability_domains: exists
-          ? prev.availability_domains.filter((item) => item !== ad)
-          : [...prev.availability_domains, ad],
+          ? current.filter((item) => item !== ad)
+          : [...current, ad],
       };
     });
   };
@@ -385,663 +547,773 @@ export function PresetsPage({
   const addManualAd = () => {
     const val = manualAdInput.trim();
     if (!val) return;
-    if (!draft.availability_domains.includes(val)) {
+    if (!draftAds.includes(val)) {
       setDraft((prev) => ({
         ...prev,
-        availability_domains: [...prev.availability_domains, val],
+        availability_domains: [...(prev.availability_domains ?? []), val],
       }));
     }
     setManualAdInput('');
   };
 
-  const hasSubnets = Boolean(discovered && discovered.subnets.length > 0);
-  const hasImages = Boolean(discovered && discovered.images.length > 0);
+  const hasSubnets = discoveredSubnets.length > 0;
+  const hasImages = discoveredImages.length > 0;
   const showSubnetDropdown = hasSubnets && !manualSubnetMode;
   const showImageDropdown = hasImages && !manualImageMode;
 
+  const isEditingActive =
+    !isCreatingNew && Boolean(selectedPreset && selectedPreset.id === activePresetId);
+  const isCurrentBusy = Boolean(selectedPreset && busyId === selectedPreset.id);
+
   return (
-    <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
-      {/* Left Column: Saved Presets List */}
-      <div className="xl:col-span-4">
-        <div className="card p-4">
-          <div className="mb-3.5 flex items-center justify-between">
-            <div>
-              <h2 className="text-sm font-semibold text-slate-100">
-                已保存配置方案
-              </h2>
-              <p className="text-xs text-slate-400">
-                共 {presets.length} 个方案，可一键切换激活
+    <div className="space-y-5">
+      {/* Top Preset Switcher & Manager Bar */}
+      <section className="glass-card p-5">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex min-w-0 items-start gap-3.5">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-indigo-200/80 bg-indigo-50/90 text-indigo-600 shadow-sm dark:border-indigo-400/25 dark:bg-indigo-500/15 dark:text-indigo-300">
+              <Layers className="h-5 w-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="truncate text-lg font-semibold tracking-tight text-slate-800 dark:text-slate-100">
+                  {isCreatingNew
+                    ? '新建配置方案'
+                    : draft.name || selectedPreset?.name || '未命名方案'}
+                </h2>
+
+                {isEditingActive && (
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/[0.12] px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:border-emerald-400/30 dark:bg-emerald-500/15 dark:text-emerald-300">
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400" />
+                    当前激活
+                  </span>
+                )}
+
+                {isCreatingNew && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-indigo-400/40 bg-indigo-500/[0.12] px-2.5 py-0.5 text-[11px] font-medium text-indigo-700 dark:border-indigo-400/35 dark:bg-indigo-500/20 dark:text-indigo-200">
+                    新建草稿
+                  </span>
+                )}
+
+                {!isCreatingNew && isDirty && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/50 bg-amber-500/[0.12] px-2.5 py-0.5 text-[11px] font-medium text-amber-700 dark:border-amber-400/35 dark:bg-amber-500/15 dark:text-amber-300">
+                    未保存修改
+                  </span>
+                )}
+              </div>
+
+              <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
+                <span className="font-mono text-slate-600 dark:text-slate-300">
+                  {draft.region || '未选区域'}
+                </span>
+                <span>·</span>
+                <span className="font-mono">
+                  {draft.ocpus}C / {draft.memory_in_gbs}G / {draft.boot_volume_size_in_gbs}G
+                </span>
+                <span>·</span>
+                <span className="font-mono">
+                  {draft.retry.min_interval_sec}-{draft.retry.max_interval_sec}s 重试
+                </span>
               </p>
             </div>
+          </div>
+
+          {/* Manager Action Controls */}
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={handleStartNew}
-              className="btn-primary px-3 py-1.5 text-xs"
+              className="btn-primary px-3.5 py-2 text-xs"
             >
               <Plus className="h-3.5 w-3.5" />
               新建方案
             </button>
+
+            {selectedPreset && !isCreatingNew && !isEditingActive && (
+              <button
+                type="button"
+                disabled={isCurrentBusy}
+                onClick={() => handleActivate(selectedPreset)}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-500/35 bg-emerald-500/[0.12] px-3.5 py-2 text-xs font-medium text-emerald-700 transition-all hover:bg-emerald-500/20 active:scale-[0.98] disabled:opacity-50 dark:border-emerald-400/35 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25"
+              >
+                {isCurrentBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                )}
+                设为激活
+              </button>
+            )}
+
+            {selectedPreset && !isCreatingNew && (
+              <button
+                type="button"
+                onClick={() => handleDuplicate(selectedPreset)}
+                className="btn-secondary px-3 py-2 text-xs"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                复制方案
+              </button>
+            )}
+
+            {selectedPreset && !isCreatingNew && (
+              <button
+                type="button"
+                disabled={isCurrentBusy}
+                onClick={() => handleDelete(selectedPreset)}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200/90 bg-white/80 px-3 py-2 text-xs font-medium text-slate-600 shadow-sm transition-all hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600 active:scale-[0.98] disabled:opacity-50 dark:border-white/[0.11] dark:bg-white/[0.06] dark:text-slate-300 dark:hover:border-rose-400/40 dark:hover:bg-rose-500/15 dark:hover:text-rose-300"
+              >
+                {isCurrentBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                删除方案
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Horizontal Frosted Preset Selector Strip */}
+        <div className="glass-inset mt-4 p-3">
+          <div className="mb-2 flex items-center justify-between px-1">
+            <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              方案快速切换（共 {presets.length} 个已保存方案）
+            </span>
+            {presets.length > 0 && (
+              <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                点击胶囊切换编辑目标
+              </span>
+            )}
           </div>
 
-          <div className="space-y-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             {isCreatingNew && (
-              <div className="rounded-xl border border-indigo-500/60 bg-indigo-500/10 p-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-indigo-300">
-                    正在创建新方案...
-                  </span>
-                  <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 text-[10px] text-indigo-200">
-                    未保存
-                  </span>
-                </div>
-                <p className="mt-1 truncate text-xs text-slate-400">
-                  {draft.name || '未命名方案'} · {draft.region}
-                </p>
+              <div className="inline-flex items-center gap-2 rounded-2xl border border-indigo-400/70 bg-white px-3.5 py-2 text-xs font-medium text-indigo-700 shadow-sm dark:border-indigo-400/50 dark:bg-indigo-500/20 dark:text-indigo-200">
+                <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                <span className="max-w-[160px] truncate">
+                  {draft.name || '新建 ARM 方案'}
+                </span>
+                <span className="rounded-full bg-indigo-500/[0.12] px-1.5 py-0.5 font-mono text-[10px] text-indigo-600 dark:bg-indigo-400/20 dark:text-indigo-200">
+                  新建
+                </span>
               </div>
             )}
 
             {presets.length === 0 && !isCreatingNew && (
-              <div className="rounded-xl border border-dashed border-slate-700 py-8 text-center text-xs text-slate-500">
-                暂无配置方案，点击右上角「新建方案」开始配置
+              <div className="w-full rounded-xl border border-dashed border-slate-300/80 py-4 text-center text-xs text-slate-500 dark:border-white/[0.12] dark:text-slate-400">
+                暂无已保存方案，点击右上角「新建方案」开始配置
               </div>
             )}
 
             {presets.map((preset) => {
               const isSelected = !isCreatingNew && selectedId === preset.id;
               const isActive = preset.id === activePresetId;
-              const isBusy = busyId === preset.id;
               return (
-                <div
+                <button
                   key={preset.id}
+                  type="button"
                   onClick={() => selectPreset(preset)}
-                  className={`cursor-pointer rounded-xl border p-3.5 transition-all ${
+                  className={`group inline-flex items-center gap-2 rounded-2xl border px-3.5 py-2 text-left text-xs transition-all ${
                     isSelected
-                      ? 'border-indigo-500/70 bg-indigo-500/10 shadow-md shadow-indigo-950/30'
-                      : 'border-slate-800 bg-slate-950/50 hover:border-slate-700 hover:bg-slate-900/80'
+                      ? 'border-indigo-400/70 bg-white text-slate-900 shadow-[0_6px_18px_-8px_rgba(79,70,229,0.28),inset_0_1px_0_rgba(255,255,255,0.95)] dark:border-indigo-400/55 dark:bg-white/[0.14] dark:text-white dark:shadow-[0_6px_18px_-8px_rgba(0,0,0,0.5)]'
+                      : 'border-slate-200/70 bg-white/55 text-slate-600 hover:border-slate-300 hover:bg-white/90 hover:text-slate-900 dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-slate-300 dark:hover:border-white/20 dark:hover:bg-white/[0.09] dark:hover:text-white'
                   }`}
                 >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="truncate text-sm font-semibold text-slate-100">
-                          {preset.name}
-                        </span>
-                        {isActive && (
-                          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
-                            <CheckCircle2 className="h-3 w-3" />
-                            当前激活
-                          </span>
-                        )}
-                      </div>
-                      {preset.description && (
-                        <p className="mt-0.5 truncate text-xs text-slate-400">
-                          {preset.description}
-                        </p>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-slate-400">
-                    <span className="rounded bg-slate-800/90 px-1.5 py-0.5 text-slate-300">
-                      {preset.region}
-                    </span>
-                    <span className="rounded bg-slate-800/90 px-1.5 py-0.5 text-indigo-300">
-                      {preset.ocpus}C / {preset.memory_in_gbs}G /{' '}
-                      {preset.boot_volume_size_in_gbs}G
-                    </span>
-                    <span className="rounded bg-slate-800/90 px-1.5 py-0.5">
-                      {preset.retry.min_interval_sec}-{preset.retry.max_interval_sec}s
-                    </span>
-                  </div>
-
-                  {/* Quick Actions */}
-                  <div
-                    className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-slate-800/80 pt-2.5"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    {!isActive && (
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => handleActivate(preset)}
-                        className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-[11px] font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20 disabled:opacity-50"
-                      >
-                        {isBusy ? (
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                        ) : (
-                          <CheckCircle2 className="h-3 w-3" />
-                        )}
-                        设为激活
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={() => handleDuplicate(preset)}
-                      className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/80 px-2 py-1 text-[11px] text-slate-300 transition-colors hover:bg-slate-700 hover:text-white"
-                    >
-                      <Copy className="h-3 w-3" />
-                      复制
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => handleDelete(preset)}
-                      className="ml-auto inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-2 py-1 text-[11px] text-slate-400 transition-colors hover:border-rose-500/40 hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-50"
-                    >
-                      <Trash2 className="h-3 w-3" />
-                      删除
-                    </button>
-                  </div>
-                </div>
+                  <span
+                    className={`h-2 w-2 shrink-0 rounded-full ${
+                      isActive
+                        ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.65)] dark:bg-emerald-400'
+                        : isSelected
+                          ? 'bg-indigo-500 dark:bg-indigo-400'
+                          : 'bg-slate-300 dark:bg-slate-600'
+                    }`}
+                  />
+                  <span className="max-w-[150px] truncate font-medium">
+                    {preset.name}
+                  </span>
+                  <span className="rounded-md bg-slate-100/90 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:bg-white/[0.08] dark:text-slate-400">
+                    {preset.region} · {preset.ocpus}C/{preset.memory_in_gbs}G
+                  </span>
+                </button>
               );
             })}
           </div>
         </div>
-      </div>
+      </section>
 
-      {/* Right Column: Rich Preset Editor */}
-      <div className="space-y-5 xl:col-span-8">
-        {/* Top Editor Action Bar */}
-        <div className="card flex flex-wrap items-center justify-between gap-3 p-4">
+      {/* Section 1: Basic Info */}
+      <section className="glass-card p-5">
+        <div className="mb-4 flex items-center gap-2.5">
+          <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-slate-200/80 bg-white/80 text-indigo-600 shadow-sm dark:border-white/[0.1] dark:bg-white/[0.07] dark:text-indigo-300">
+            <SlidersHorizontal className="h-4 w-4" />
+          </div>
           <div>
-            <h2 className="text-base font-semibold text-slate-100">
-              {isCreatingNew ? '新建配置方案' : `编辑方案：${draft.name || '未命名'}`}
-            </h2>
-            <p className="text-xs text-slate-400">
-              配置实例规格、云端网络镜像资源、SSH 密钥与抢机重试策略
+            <h3 className="text-sm font-semibold text-slate-800 dark:text-slate-100">
+              基本信息
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              定义方案识别名称与创建到 OCI 后的实例显示名称
             </p>
           </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={handleReset}
-              disabled={saving}
-              className="btn-secondary py-1.5 text-xs"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              重置
-            </button>
-            <button
-              type="button"
-              onClick={handleSave}
-              disabled={saving}
-              className="btn-primary py-1.5 text-xs"
-            >
-              {saving ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Save className="h-3.5 w-3.5" />
-              )}
-              {isCreatingNew ? '创建并保存方案' : '保存方案修改'}
-            </button>
-          </div>
         </div>
 
-        {/* Section 1: Basic Info */}
-        <div className="card p-5">
-          <h3 className="mb-4 text-sm font-semibold text-slate-100">基本信息</h3>
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-            <div>
-              <label className="label-base">方案名称 *</label>
-              <input
-                type="text"
-                value={draft.name}
-                onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-                placeholder="例如：东京 ARM 2C12G 主力"
-                className="input-base"
-              />
-            </div>
-            <div>
-              <label className="label-base">OCI 实例显示名称</label>
-              <input
-                type="text"
-                value={draft.display_name}
-                onChange={(e) =>
-                  setDraft({ ...draft, display_name: e.target.value })
-                }
-                placeholder="oci-arm-node"
-                className="input-base font-mono text-xs"
-              />
-            </div>
-            <div>
-              <label className="label-base">备注描述（可选）</label>
-              <input
-                type="text"
-                value={draft.description}
-                onChange={(e) =>
-                  setDraft({ ...draft, description: e.target.value })
-                }
-                placeholder="用途说明或配置备注"
-                className="input-base"
-              />
-            </div>
+        <div className="glass-inset grid grid-cols-1 gap-4 p-4 md:grid-cols-3">
+          <div>
+            <label className="label-base">方案名称 *</label>
+            <input
+              type="text"
+              value={draft.name}
+              onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+              placeholder="例如：东京 ARM 2C12G 主力"
+              className="input-base"
+            />
+          </div>
+          <div>
+            <label className="label-base">OCI 实例显示名称</label>
+            <input
+              type="text"
+              value={draft.display_name}
+              onChange={(e) =>
+                setDraft({ ...draft, display_name: e.target.value })
+              }
+              placeholder="oci-arm-node"
+              className="input-base font-mono text-xs"
+            />
+          </div>
+          <div>
+            <label className="label-base">备注描述（可选）</label>
+            <input
+              type="text"
+              value={draft.description}
+              onChange={(e) =>
+                setDraft({ ...draft, description: e.target.value })
+              }
+              placeholder="用途说明或配置备注"
+              className="input-base"
+            />
           </div>
         </div>
+      </section>
 
-        {/* Section 2: Hardware Spec Presets + Overrides */}
-        <div className="card p-5">
-          <div className="mb-3.5 flex items-center gap-2">
-            <Cpu className="h-4 w-4 text-indigo-400" />
-            <h3 className="text-sm font-semibold text-slate-100">
-              计算规格预设（一键套用 / 自定义微调）
-            </h3>
+      {/* Section 2: Hardware Spec Presets + Overrides */}
+      <section className="glass-card p-5">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-slate-200/80 bg-white/80 text-indigo-600 shadow-sm dark:border-white/[0.1] dark:bg-white/[0.07] dark:text-indigo-300">
+              <Cpu className="h-4 w-4" />
+            </div>
+            <div>
+              <h3 className="text-sm font-semibold text-slate-800 dark:text-slate-100">
+                计算规格与硬件预设
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                一键套用常用永久免费配比，或下方自定义微调参数
+              </p>
+            </div>
           </div>
 
-          <div className="mb-4 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-            {SPEC_TEMPLATES.map((tpl) => {
-              const matched =
-                draft.shape === tpl.shape &&
-                draft.ocpus === tpl.ocpus &&
-                draft.memory_in_gbs === tpl.memory_in_gbs;
-              return (
-                <button
-                  key={tpl.key}
-                  type="button"
-                  onClick={() =>
-                    setDraft((prev) => ({
-                      ...prev,
-                      shape: tpl.shape,
-                      ocpus: tpl.ocpus,
-                      memory_in_gbs: tpl.memory_in_gbs,
-                      boot_volume_size_in_gbs: tpl.boot_volume_size_in_gbs,
-                    }))
-                  }
-                  className={`flex flex-col items-start rounded-xl border p-3 text-left transition-all ${
-                    matched
-                      ? 'border-indigo-500 bg-indigo-500/15 shadow-sm shadow-indigo-950/40'
-                      : 'border-slate-800 bg-slate-950/60 hover:border-slate-700 hover:bg-slate-900'
-                  }`}
-                >
+          <span className="glass-pill px-3 py-1 font-mono text-[11px] font-medium text-slate-600 dark:text-slate-300">
+            {draft.shape || 'VM.Standard.A1.Flex'}
+          </span>
+        </div>
+
+        {/* Quick Hardware Spec Selectable Tiles */}
+        <div className="mb-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {SPEC_TEMPLATES.map((tpl) => {
+            const matched =
+              draft.shape === tpl.shape &&
+              draft.ocpus === tpl.ocpus &&
+              draft.memory_in_gbs === tpl.memory_in_gbs;
+            return (
+              <button
+                key={tpl.key}
+                type="button"
+                onClick={() =>
+                  setDraft((prev) => ({
+                    ...prev,
+                    shape: tpl.shape,
+                    ocpus: tpl.ocpus,
+                    memory_in_gbs: tpl.memory_in_gbs,
+                    boot_volume_size_in_gbs: tpl.boot_volume_size_in_gbs,
+                  }))
+                }
+                className={`group flex flex-col items-start justify-between rounded-[18px] border p-3.5 text-left transition-all duration-200 ${
+                  matched
+                    ? 'border-indigo-400/80 bg-indigo-50/90 shadow-[0_8px_22px_-10px_rgba(79,70,229,0.35),inset_0_1px_0_rgba(255,255,255,0.95)] dark:border-indigo-400/60 dark:bg-indigo-500/20 dark:shadow-[0_8px_22px_-10px_rgba(99,102,241,0.45)]'
+                    : 'border-slate-200/80 bg-white/65 hover:border-indigo-300/70 hover:bg-white/95 dark:border-white/[0.09] dark:bg-white/[0.04] dark:hover:border-white/20 dark:hover:bg-white/[0.08]'
+                }`}
+              >
+                <div className="flex w-full items-center justify-between gap-2">
                   <span
                     className={`text-xs font-semibold ${
-                      matched ? 'text-indigo-200' : 'text-slate-100'
+                      matched
+                        ? 'text-indigo-700 dark:text-indigo-200'
+                        : 'text-slate-800 dark:text-slate-100'
                     }`}
                   >
                     {tpl.label}
                   </span>
-                  <span className="mt-1 text-[11px] text-slate-400">
-                    {tpl.badge}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+                  {matched && (
+                    <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-indigo-500 text-white shadow-sm">
+                      <Check className="h-2.5 w-2.5" />
+                    </span>
+                  )}
+                </div>
+                <span className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  {tpl.badge}
+                </span>
+                <div className="mt-2.5 inline-flex items-center gap-1 rounded-lg bg-slate-100/90 px-2 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-white/[0.07] dark:text-slate-300">
+                  {tpl.ocpus}C · {tpl.memory_in_gbs}G · {tpl.boot_volume_size_in_gbs}G
+                </div>
+              </button>
+            );
+          })}
+        </div>
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
-            <div className="sm:col-span-2">
-              <label className="label-base">实例 Shape</label>
-              <input
-                type="text"
-                value={draft.shape}
-                onChange={(e) => setDraft({ ...draft, shape: e.target.value })}
-                placeholder="VM.Standard.A1.Flex"
-                className="input-base font-mono text-xs"
-              />
-            </div>
-
-            <div>
-              <label className="label-base">OCPU 核心数</label>
-              <input
-                type="number"
-                min={1}
-                max={64}
-                step={1}
-                value={draft.ocpus}
-                onChange={(e) =>
-                  setDraft({ ...draft, ocpus: Number(e.target.value) })
-                }
-                className="input-base font-mono text-xs"
-              />
-            </div>
-
-            <div>
-              <label className="label-base">内存 (GB)</label>
-              <input
-                type="number"
-                min={1}
-                max={512}
-                step={1}
-                value={draft.memory_in_gbs}
-                onChange={(e) =>
-                  setDraft({ ...draft, memory_in_gbs: Number(e.target.value) })
-                }
-                className="input-base font-mono text-xs"
-              />
-            </div>
-
-            <div>
-              <label className="label-base">引导卷 (GB)</label>
-              <input
-                type="number"
-                min={47}
-                max={2048}
-                step={1}
-                value={draft.boot_volume_size_in_gbs}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    boot_volume_size_in_gbs: Number(e.target.value),
-                  })
-                }
-                className="input-base font-mono text-xs"
-              />
-            </div>
-          </div>
-
-          <div className="mt-4 flex items-center justify-between rounded-lg border border-slate-800/80 bg-slate-950/50 px-3.5 py-2.5">
-            <div>
-              <div className="text-xs font-medium text-slate-200">
-                自动分配公网 IPv4 (Assign Public IP)
-              </div>
-              <div className="text-[11px] text-slate-500">
-                仅在公有 Subnet 下生效；若选择私有子网请关闭此项
-              </div>
-            </div>
+        {/* Fine-grained Spec Inputs */}
+        <div className="glass-inset grid grid-cols-1 gap-4 p-4 sm:grid-cols-2 lg:grid-cols-5">
+          <div className="sm:col-span-2">
+            <label className="label-base">实例 Shape</label>
             <input
-              type="checkbox"
-              checked={draft.assign_public_ip}
+              type="text"
+              value={draft.shape}
+              onChange={(e) => setDraft({ ...draft, shape: e.target.value })}
+              placeholder="VM.Standard.A1.Flex"
+              className="input-base font-mono text-xs"
+            />
+          </div>
+
+          <div>
+            <label className="label-base">OCPU 核心数</label>
+            <input
+              type="number"
+              min={1}
+              max={64}
+              step={1}
+              value={draft.ocpus}
               onChange={(e) =>
-                setDraft({ ...draft, assign_public_ip: e.target.checked })
+                setDraft({ ...draft, ocpus: Number(e.target.value) })
               }
-              className="h-4 w-4 rounded accent-indigo-500"
+              className="input-base font-mono text-xs"
+            />
+          </div>
+
+          <div>
+            <label className="label-base">内存 (GB)</label>
+            <input
+              type="number"
+              min={1}
+              max={512}
+              step={1}
+              value={draft.memory_in_gbs}
+              onChange={(e) =>
+                setDraft({ ...draft, memory_in_gbs: Number(e.target.value) })
+              }
+              className="input-base font-mono text-xs"
+            />
+          </div>
+
+          <div>
+            <label className="label-base">引导卷 (GB)</label>
+            <input
+              type="number"
+              min={47}
+              max={2048}
+              step={1}
+              value={draft.boot_volume_size_in_gbs}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  boot_volume_size_in_gbs: Number(e.target.value),
+                })
+              }
+              className="input-base font-mono text-xs"
             />
           </div>
         </div>
 
-        {/* Section 3: Cloud Resource Discovery (Region / AD / FD / Subnet / Image) */}
-        <div className="card p-5">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <Globe className="h-4 w-4 text-indigo-400" />
-              <div>
-                <h3 className="text-sm font-semibold text-slate-100">
-                  云端区域、网络与镜像资源
-                </h3>
-                <p className="text-xs text-slate-400">
-                  点击右侧按钮自动拉取当前 Region 下的 AD、FD、Subnet 与最新 ARM64 镜像
-                </p>
-              </div>
+        {/* Assign Public IPv4 Toggle */}
+        <div className="glass-inset mt-3.5 flex items-center justify-between gap-4 px-4 py-3">
+          <div>
+            <div className="text-xs font-medium text-slate-800 dark:text-slate-100">
+              自动分配公网 IPv4 (Assign Public IP)
             </div>
+            <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              仅在公有 Subnet 下生效；若选择私有子网请关闭此项
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={draft.assign_public_ip}
+            onClick={() =>
+              setDraft({ ...draft, assign_public_ip: !draft.assign_public_ip })
+            }
+            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 ${
+              draft.assign_public_ip
+                ? 'border-indigo-500 bg-indigo-500'
+                : 'border-slate-300 bg-slate-200 dark:border-white/15 dark:bg-white/10'
+            }`}
+          >
+            <span
+              className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform duration-200 ${
+                draft.assign_public_ip ? 'translate-x-5' : 'translate-x-1'
+              }`}
+            />
+          </button>
+        </div>
+      </section>
 
-            <button
-              type="button"
-              onClick={handleDiscover}
-              disabled={discovering}
-              className="btn-emerald"
-            >
-              {discovering ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Radar className="h-4 w-4" />
-              )}
-              云端资源一键探测
-            </button>
+      {/* Section 3: Cloud Resource Discovery (Region / AD / FD / Subnet / Image) */}
+      <section className="glass-card p-5">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-slate-200/80 bg-white/80 text-emerald-600 shadow-sm dark:border-white/[0.1] dark:bg-white/[0.07] dark:text-emerald-300">
+              <Globe className="h-4 w-4" />
+            </div>
+            <div>
+              <h3 className="text-sm font-semibold text-slate-800 dark:text-slate-100">
+                云端区域、网络与镜像资源
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                点击右侧按钮自动拉取当前 Region 下的 AD、FD、Subnet 与最新兼容镜像
+              </p>
+            </div>
           </div>
 
-          <div className="space-y-4">
-            {/* Region & Fault Domain */}
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              <div>
-                <div className="mb-1.5 flex items-center justify-between">
-                  <label className="text-xs font-medium text-slate-300">
-                    目标区域 (Region)
-                  </label>
+          <button
+            type="button"
+            onClick={handleDiscover}
+            disabled={discovering}
+            className="btn-emerald"
+          >
+            {discovering ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Radar className="h-4 w-4" />
+            )}
+            拉取云端资源
+          </button>
+        </div>
+
+        {discovered && (
+          <div className="mb-4 flex flex-wrap items-center gap-2 rounded-2xl border border-emerald-500/25 bg-emerald-500/[0.08] px-3.5 py-2 text-xs text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-500/[0.12] dark:text-emerald-300">
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+            <span className="font-medium">
+              已同步区域 <span className="font-mono">{discovered.region}</span>
+            </span>
+            <span className="text-emerald-600/70 dark:text-emerald-400/60">·</span>
+            <span>{discoveredAds.length} 个可用域</span>
+            <span className="text-emerald-600/70 dark:text-emerald-400/60">·</span>
+            <span>{discoveredSubnets.length} 个子网</span>
+            <span className="text-emerald-600/70 dark:text-emerald-400/60">·</span>
+            <span>{discoveredImages.length} 个镜像</span>
+          </div>
+        )}
+
+        <div className="space-y-4">
+          {/* Region & Fault Domain */}
+          <div className="glass-inset grid grid-cols-1 gap-4 p-4 md:grid-cols-2">
+            <div>
+              <div className="mb-1.5 flex items-center justify-between">
+                <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                  目标区域 (Region)
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setCustomRegionMode((v) => !v)}
+                  className="text-[11px] font-medium text-indigo-600 transition-colors hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300"
+                >
+                  {customRegionMode ? '切换常用列表' : '自定义输入'}
+                </button>
+              </div>
+              {customRegionMode ? (
+                <input
+                  type="text"
+                  value={draft.region}
+                  onChange={(e) =>
+                    setDraft({ ...draft, region: e.target.value })
+                  }
+                  placeholder="例如：ap-tokyo-1"
+                  className="input-base font-mono text-xs"
+                />
+              ) : (
+                <select
+                  value={
+                    COMMON_OCI_REGIONS.some((r) => r.code === draft.region)
+                      ? draft.region
+                      : ''
+                  }
+                  onChange={(e) =>
+                    setDraft({ ...draft, region: e.target.value })
+                  }
+                  className="input-base text-xs"
+                >
+                  {!COMMON_OCI_REGIONS.some(
+                    (r) => r.code === draft.region
+                  ) && (
+                    <option value="" className={OPTION_CLASS}>
+                      {draft.region || '请选择区域...'}
+                    </option>
+                  )}
+                  {COMMON_OCI_REGIONS.map((r) => (
+                    <option
+                      key={r.code}
+                      value={r.code}
+                      className={OPTION_CLASS}
+                    >
+                      {r.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+
+            <div>
+              <label className="label-base">容错域 (Fault Domain / FD)</label>
+              <select
+                value={draft.fault_domain}
+                onChange={(e) =>
+                  setDraft({ ...draft, fault_domain: e.target.value })
+                }
+                className="input-base text-xs"
+              >
+                <option value="" className={OPTION_CLASS}>
+                  自动推荐（不指定 FD，推荐）
+                </option>
+                {faultDomainOptions.map((fd) => (
+                  <option key={fd} value={fd} className={OPTION_CLASS}>
+                    {fd}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* Availability Domains Multi-select Pill Checkboxes + Manual Add */}
+          <div className="glass-inset p-4">
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+              <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                可用域 (Availability Domains / AD，多选自动轮询)
+              </label>
+              {allAdOptions.length > 0 && (
+                <div className="flex items-center gap-2 text-[11px]">
                   <button
                     type="button"
-                    onClick={() => setCustomRegionMode((v) => !v)}
-                    className="text-[11px] text-indigo-400 hover:text-indigo-300"
+                    onClick={() =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        availability_domains: [...allAdOptions],
+                      }))
+                    }
+                    className="font-medium text-indigo-600 hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300"
                   >
-                    {customRegionMode ? '切换常用列表' : '自定义输入'}
+                    全选
+                  </button>
+                  <span className="text-slate-300 dark:text-slate-600">|</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        availability_domains: [],
+                      }))
+                    }
+                    className="text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+                  >
+                    清空
                   </button>
                 </div>
-                {customRegionMode ? (
-                  <input
-                    type="text"
-                    value={draft.region}
-                    onChange={(e) =>
-                      setDraft({ ...draft, region: e.target.value })
-                    }
-                    placeholder="例如：ap-tokyo-1"
-                    className="input-base font-mono text-xs"
-                  />
-                ) : (
+              )}
+            </div>
+
+            {allAdOptions.length > 0 ? (
+              <div className="mb-3 flex flex-wrap gap-2">
+                {allAdOptions.map((ad) => {
+                  const checked = draftAds.includes(ad);
+                  return (
+                    <label
+                      key={ad}
+                      className={`inline-flex cursor-pointer items-center gap-2 rounded-full border px-3 py-1.5 font-mono text-xs transition-all ${
+                        checked
+                          ? 'border-indigo-400/75 bg-indigo-50/95 text-indigo-700 shadow-sm dark:border-indigo-400/55 dark:bg-indigo-500/20 dark:text-indigo-200'
+                          : 'border-slate-200/90 bg-white/70 text-slate-600 hover:border-slate-300 hover:bg-white dark:border-white/[0.1] dark:bg-white/[0.04] dark:text-slate-300 dark:hover:border-white/20 dark:hover:bg-white/[0.08]'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleAd(ad)}
+                        className="sr-only"
+                      />
+                      <span
+                        className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition-colors ${
+                          checked
+                            ? 'border-indigo-500 bg-indigo-500 text-white'
+                            : 'border-slate-300 bg-white dark:border-white/20 dark:bg-slate-900/60'
+                        }`}
+                      >
+                        {checked && <Check className="h-2.5 w-2.5" />}
+                      </span>
+                      <span className="max-w-[260px] truncate" title={ad}>
+                        {ad}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="mb-3 rounded-xl border border-dashed border-slate-300/80 bg-white/50 px-3.5 py-2.5 text-xs text-slate-500 dark:border-white/[0.12] dark:bg-white/[0.02] dark:text-slate-400">
+                尚未拉取到可用域，可点击右上角「拉取云端资源」自动获取，或在下方手动添加 AD 名称
+              </div>
+            )}
+
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={manualAdInput}
+                onChange={(e) => setManualAdInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    addManualAd();
+                  }
+                }}
+                placeholder="手动添加 AD，例如：aBcD:AP-TOKYO-1-AD-1"
+                className="input-base font-mono text-xs"
+              />
+              <button
+                type="button"
+                onClick={addManualAd}
+                className="btn-secondary shrink-0 py-2 text-xs"
+              >
+                添加 AD
+              </button>
+            </div>
+          </div>
+
+          {/* Subnet & Image 2-Column Responsive Row */}
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            {/* Subnet Selector + Public/Private Pastel Badge + Manual OCID Toggle */}
+            <div className="glass-inset flex flex-col justify-between p-4">
+              <div>
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Network className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
+                    <label className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                      子网 (Subnet)
+                    </label>
+                    {selectedSubnetObj && (
+                      <span
+                        className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                          selectedSubnetObj.prohibit_public_ip
+                            ? 'border-amber-400/40 bg-amber-500/[0.12] text-amber-700 dark:border-amber-400/35 dark:bg-amber-500/15 dark:text-amber-300'
+                            : 'border-emerald-500/35 bg-emerald-500/[0.12] text-emerald-700 dark:border-emerald-400/30 dark:bg-emerald-500/15 dark:text-emerald-300'
+                        }`}
+                      >
+                        {selectedSubnetObj.prohibit_public_ip
+                          ? '私有子网 · 仅内网'
+                          : '公有子网 · 公网可用'}
+                      </span>
+                    )}
+                  </div>
+
+                  {hasSubnets && (
+                    <button
+                      type="button"
+                      onClick={() => setManualSubnetMode((v) => !v)}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300"
+                    >
+                      {manualSubnetMode ? (
+                        <>
+                          <List className="h-3 w-3" />
+                          切换下拉列表
+                        </>
+                      ) : (
+                        <>
+                          <Edit3 className="h-3 w-3" />
+                          手动输入 OCID
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+
+                {showSubnetDropdown ? (
                   <select
-                    value={
-                      COMMON_OCI_REGIONS.some((r) => r.code === draft.region)
-                        ? draft.region
-                        : ''
-                    }
+                    value={draft.subnet_id}
                     onChange={(e) =>
-                      setDraft({ ...draft, region: e.target.value })
+                      setDraft({ ...draft, subnet_id: e.target.value })
                     }
                     className="input-base text-xs"
                   >
-                    {!COMMON_OCI_REGIONS.some(
-                      (r) => r.code === draft.region
-                    ) && (
-                      <option value="">
-                        {draft.region || '请选择区域...'}
-                      </option>
-                    )}
-                    {COMMON_OCI_REGIONS.map((r) => (
-                      <option key={r.code} value={r.code}>
-                        {r.label}
+                    <option value="" className={OPTION_CLASS}>
+                      请选择子网...
+                    </option>
+                    {discoveredSubnets.map((subnet) => (
+                      <option
+                        key={subnet.id}
+                        value={subnet.id}
+                        className={OPTION_CLASS}
+                      >
+                        {subnet.display_name} ({subnet.cidr_block}) —{' '}
+                        {subnet.prohibit_public_ip ? '[仅内网]' : '[公网可用]'}
                       </option>
                     ))}
-                  </select>
-                )}
-              </div>
-
-              <div>
-                <label className="label-base">容错域 (Fault Domain / FD)</label>
-                <select
-                  value={draft.fault_domain}
-                  onChange={(e) =>
-                    setDraft({ ...draft, fault_domain: e.target.value })
-                  }
-                  className="input-base text-xs"
-                >
-                  <option value="">自动推荐（不指定 FD，推荐）</option>
-                  {faultDomainOptions.map((fd) => (
-                    <option key={fd} value={fd}>
-                      {fd}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            {/* Availability Domains Multi-select + Manual Fallback */}
-            <div>
-              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
-                <label className="text-xs font-medium text-slate-300">
-                  可用域 (Availability Domains / AD，多选自动轮询)
-                </label>
-                {allAdOptions.length > 0 && (
-                  <div className="flex items-center gap-2 text-[11px]">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setDraft((prev) => ({
-                          ...prev,
-                          availability_domains: [...allAdOptions],
-                        }))
-                      }
-                      className="text-indigo-400 hover:text-indigo-300"
-                    >
-                      全选
-                    </button>
-                    <span className="text-slate-600">|</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setDraft((prev) => ({
-                          ...prev,
-                          availability_domains: [],
-                        }))
-                      }
-                      className="text-slate-400 hover:text-slate-200"
-                    >
-                      清空
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              {allAdOptions.length > 0 ? (
-                <div className="mb-2.5 grid grid-cols-1 gap-2 sm:grid-cols-3">
-                  {allAdOptions.map((ad) => {
-                    const checked = draft.availability_domains.includes(ad);
-                    return (
-                      <label
-                        key={ad}
-                        className={`flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 font-mono text-xs transition-colors ${
-                          checked
-                            ? 'border-indigo-500/60 bg-indigo-500/15 text-indigo-200'
-                            : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700'
-                        }`}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => toggleAd(ad)}
-                          className="h-3.5 w-3.5 rounded accent-indigo-500"
-                        />
-                        <span className="truncate" title={ad}>
-                          {ad}
-                        </span>
-                      </label>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div className="mb-2.5 rounded-lg border border-dashed border-slate-800 bg-slate-950/40 px-3 py-2.5 text-xs text-slate-500">
-                  尚未探测到 AD，可点击上方「云端资源一键探测」自动获取，或在下方手动添加 AD 名称
-                </div>
-              )}
-
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  value={manualAdInput}
-                  onChange={(e) => setManualAdInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      addManualAd();
-                    }
-                  }}
-                  placeholder="手动添加 AD，例如：aBcD:AP-TOKYO-1-AD-1"
-                  className="input-base font-mono text-xs"
-                />
-                <button
-                  type="button"
-                  onClick={addManualAd}
-                  className="btn-secondary shrink-0 py-2 text-xs"
-                >
-                  添加 AD
-                </button>
-              </div>
-            </div>
-
-            {/* Subnet Selector + Manual OCID Toggle */}
-            <div>
-              <div className="mb-1.5 flex items-center justify-between">
-                <label className="text-xs font-medium text-slate-300">
-                  子网 (Subnet)
-                </label>
-                {hasSubnets && (
-                  <button
-                    type="button"
-                    onClick={() => setManualSubnetMode((v) => !v)}
-                    className="inline-flex items-center gap-1 text-[11px] text-indigo-400 hover:text-indigo-300"
-                  >
-                    {manualSubnetMode ? (
-                      <>
-                        <List className="h-3 w-3" />
-                        切换下拉列表
-                      </>
-                    ) : (
-                      <>
-                        <Edit3 className="h-3 w-3" />
-                        手动输入 OCID
-                      </>
-                    )}
-                  </button>
-                )}
-              </div>
-
-              {showSubnetDropdown ? (
-                <select
-                  value={draft.subnet_id}
-                  onChange={(e) =>
-                    setDraft({ ...draft, subnet_id: e.target.value })
-                  }
-                  className="input-base text-xs"
-                >
-                  <option value="">请选择子网...</option>
-                  {discovered!.subnets.map((subnet) => (
-                    <option key={subnet.id} value={subnet.id}>
-                      {subnet.display_name} ({subnet.cidr_block}) —{' '}
-                      {subnet.prohibit_public_ip ? '[仅内网]' : '[公网可用]'}
-                    </option>
-                  ))}
-                  {draft.subnet_id &&
-                    !discovered!.subnets.some(
-                      (s) => s.id === draft.subnet_id
-                    ) && (
-                      <option value={draft.subnet_id}>
-                        当前自定义 OCID: {draft.subnet_id}
-                      </option>
-                    )}
-                </select>
-              ) : (
-                <input
-                  type="text"
-                  value={draft.subnet_id}
-                  onChange={(e) =>
-                    setDraft({ ...draft, subnet_id: e.target.value })
-                  }
-                  placeholder="ocid1.subnet.oc1.ap-tokyo-1.aaaa...（或点击上方一键探测）"
-                  className="input-base font-mono text-xs"
-                />
-              )}
-            </div>
-
-            {/* Image Selector + OS Filter Pills + Manual OCID Toggle */}
-            <div>
-              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
-                <label className="text-xs font-medium text-slate-300">
-                  系统镜像 (Image)
-                </label>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  {showImageDropdown && (
-                    <div className="flex items-center rounded-lg border border-slate-800 bg-slate-950/80 p-0.5">
-                      {OS_FILTERS.map((f) => (
-                        <button
-                          key={f.value}
-                          type="button"
-                          onClick={() => setOsFilter(f.value)}
-                          className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                            osFilter === f.value
-                              ? 'bg-indigo-600 text-white'
-                              : 'text-slate-400 hover:text-slate-200'
-                          }`}
+                    {draft.subnet_id &&
+                      !discoveredSubnets.some(
+                        (s) => s.id === draft.subnet_id
+                      ) && (
+                        <option
+                          value={draft.subnet_id}
+                          className={OPTION_CLASS}
                         >
-                          {f.label}
-                        </button>
-                      ))}
-                    </div>
-                  )}
+                          当前自定义 OCID: {draft.subnet_id}
+                        </option>
+                      )}
+                  </select>
+                ) : (
+                  <input
+                    type="text"
+                    value={draft.subnet_id}
+                    onChange={(e) =>
+                      setDraft({ ...draft, subnet_id: e.target.value })
+                    }
+                    placeholder="ocid1.subnet.oc1.ap-tokyo-1.aaaa...（或点击上方拉取云端资源）"
+                    className="input-base font-mono text-xs"
+                  />
+                )}
+              </div>
+
+              {selectedSubnetObj && (
+                <div className="mt-2.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                  <span className="rounded-md bg-white/80 px-2 py-0.5 font-mono text-slate-600 dark:bg-white/[0.06] dark:text-slate-300">
+                    CIDR: {selectedSubnetObj.cidr_block}
+                  </span>
+                  <span className="truncate font-mono text-[10px] text-slate-400 dark:text-slate-500">
+                    {selectedSubnetObj.id}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* Image Selector + OS Filter Segmented Pills + Manual OCID Toggle */}
+            <div className="glass-inset flex flex-col justify-between p-4">
+              <div>
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Disc3 className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
+                    <label className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                      系统镜像 (Image)
+                    </label>
+                  </div>
 
                   {hasImages && (
                     <button
                       type="button"
                       onClick={() => setManualImageMode((v) => !v)}
-                      className="inline-flex items-center gap-1 text-[11px] text-indigo-400 hover:text-indigo-300"
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300"
                     >
                       {manualImageMode ? (
                         <>
@@ -1057,71 +1329,123 @@ export function PresetsPage({
                     </button>
                   )}
                 </div>
+
+                {showImageDropdown && (
+                  <div className="glass-segment-track mb-2.5 rounded-xl p-0.5">
+                    {OS_FILTERS.map((f) => {
+                      const active = osFilter === f.value;
+                      return (
+                        <button
+                          key={f.value}
+                          type="button"
+                          onClick={() => setOsFilter(f.value)}
+                          className={`flex-1 rounded-[10px] px-2 py-1 text-center text-[11px] font-medium transition-all ${
+                            active
+                              ? 'glass-segment-btn-active'
+                              : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-100'
+                          }`}
+                        >
+                          {f.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {showImageDropdown ? (
+                  <select
+                    value={draft.image_id}
+                    onChange={(e) =>
+                      setDraft({ ...draft, image_id: e.target.value })
+                    }
+                    className="input-base text-xs"
+                  >
+                    <option value="" className={OPTION_CLASS}>
+                      请选择镜像（按发布时间由新到旧，共 {filteredImages.length} 个）
+                    </option>
+                    {filteredImages.map((img) => (
+                      <option
+                        key={img.id}
+                        value={img.id}
+                        className={OPTION_CLASS}
+                      >
+                        {img.display_name} · {img.operating_system}{' '}
+                        {img.operating_system_version} (
+                        {formatShortDate(img.time_created)})
+                      </option>
+                    ))}
+                    {draft.image_id &&
+                      !filteredImages.some((i) => i.id === draft.image_id) && (
+                        <option
+                          value={draft.image_id}
+                          className={OPTION_CLASS}
+                        >
+                          当前已选 OCID: {draft.image_id}
+                        </option>
+                      )}
+                  </select>
+                ) : (
+                  <input
+                    type="text"
+                    value={draft.image_id}
+                    onChange={(e) =>
+                      setDraft({ ...draft, image_id: e.target.value })
+                    }
+                    placeholder="ocid1.image.oc1.ap-tokyo-1.aaaa...（或点击上方拉取云端资源）"
+                    className="input-base font-mono text-xs"
+                  />
+                )}
               </div>
 
-              {showImageDropdown ? (
-                <select
-                  value={draft.image_id}
-                  onChange={(e) =>
-                    setDraft({ ...draft, image_id: e.target.value })
-                  }
-                  className="input-base text-xs"
-                >
-                  <option value="">
-                    请选择镜像（已按发布时间从新到旧排序，共 {filteredImages.length} 个）
-                  </option>
-                  {filteredImages.map((img) => (
-                    <option key={img.id} value={img.id}>
-                      {img.display_name} · {img.operating_system}{' '}
-                      {img.operating_system_version} ({formatShortDate(img.time_created)})
-                    </option>
-                  ))}
-                  {draft.image_id &&
-                    !filteredImages.some((i) => i.id === draft.image_id) && (
-                      <option value={draft.image_id}>
-                        当前已选 OCID: {draft.image_id}
-                      </option>
-                    )}
-                </select>
-              ) : (
-                <input
-                  type="text"
-                  value={draft.image_id}
-                  onChange={(e) =>
-                    setDraft({ ...draft, image_id: e.target.value })
-                  }
-                  placeholder="ocid1.image.oc1.ap-tokyo-1.aaaa...（或点击上方一键探测）"
-                  className="input-base font-mono text-xs"
-                />
+              {selectedImageObj && (
+                <div className="mt-2.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                  <span className="rounded-md bg-white/80 px-2 py-0.5 font-medium text-slate-600 dark:bg-white/[0.06] dark:text-slate-300">
+                    {selectedImageObj.operating_system}{' '}
+                    {selectedImageObj.operating_system_version}
+                  </span>
+                  <span>
+                    发布于 {formatShortDate(selectedImageObj.time_created)}
+                  </span>
+                </div>
               )}
             </div>
           </div>
         </div>
+      </section>
 
-        {/* Section 4: SSH Public Key + Ed25519 Generator */}
-        <div className="card p-5">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <KeyRound className="h-4 w-4 text-indigo-400" />
-              <h3 className="text-sm font-semibold text-slate-100">
+      {/* Section 4: SSH Public Key + Ed25519 Generator */}
+      <section className="glass-card p-5">
+        <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-slate-200/80 bg-white/80 text-indigo-600 shadow-sm dark:border-white/[0.1] dark:bg-white/[0.07] dark:text-indigo-300">
+              <KeyRound className="h-4 w-4" />
+            </div>
+            <div>
+              <h3 className="text-sm font-semibold text-slate-800 dark:text-slate-100">
                 SSH 登录公钥
               </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                实例创建成功后自动注入的 SSH 公钥，支持一键生成全新 Ed25519 密钥对
+              </p>
             </div>
-            <button
-              type="button"
-              onClick={handleGenerateSsh}
-              disabled={generatingSsh}
-              className="btn-secondary py-1.5 text-xs"
-            >
-              {generatingSsh ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
-              )}
-              一键生成 Ed25519 密钥对
-            </button>
           </div>
 
+          <button
+            type="button"
+            onClick={handleGenerateSsh}
+            disabled={generatingSsh}
+            className="btn-secondary py-1.5 text-xs"
+          >
+            {generatingSsh ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Sparkles className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
+            )}
+            一键生成 Ed25519 密钥对
+          </button>
+        </div>
+
+        <div className="glass-inset p-4">
           <textarea
             value={draft.ssh_public_key}
             onChange={(e) =>
@@ -1133,24 +1457,24 @@ export function PresetsPage({
           />
 
           {generatedKeyPair && (
-            <div className="mt-3 rounded-xl border border-amber-500/40 bg-amber-950/20 p-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs font-medium text-amber-300">
-                  <AlertTriangle className="h-4 w-4 shrink-0" />
+            <div className="mt-3.5 rounded-[16px] border border-amber-300/80 bg-amber-50/90 p-3.5 dark:border-amber-400/35 dark:bg-amber-500/[0.12]">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2 text-xs font-medium text-amber-800 dark:text-amber-200">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
                   <span>
-                    Ed25519 私钥仅在本次生成时显示，服务端不会保存，请立即下载！
+                    Ed25519 私钥仅在本次生成时显示，服务端不会保存，请立即下载并妥善保管！
                   </span>
                 </div>
                 <button
                   type="button"
                   onClick={() => setGeneratedKeyPair(null)}
-                  className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                  className="rounded-lg p-1 text-amber-700/70 transition-colors hover:bg-amber-200/50 hover:text-amber-900 dark:text-amber-300/70 dark:hover:bg-amber-400/20 dark:hover:text-amber-100"
                   aria-label="关闭私钥提示"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
               </div>
-              <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              <div className="mt-3 flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => {
@@ -1178,7 +1502,7 @@ export function PresetsPage({
                   className="btn-secondary py-1.5 text-xs"
                 >
                   {copiedPrivKey ? (
-                    <Check className="h-3.5 w-3.5 text-emerald-400" />
+                    <Check className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" />
                   ) : (
                     <Copy className="h-3.5 w-3.5" />
                   )}
@@ -1188,173 +1512,243 @@ export function PresetsPage({
             </div>
           )}
         </div>
+      </section>
 
-        {/* Section 5: Retry Strategy Presets + Detailed Inputs */}
-        <div className="card p-5">
-          <div className="mb-3.5 flex items-center gap-2">
-            <Timer className="h-4 w-4 text-indigo-400" />
-            <h3 className="text-sm font-semibold text-slate-100">
+      {/* Section 5: Retry Strategy Presets + Detailed Numeric Inputs */}
+      <section className="glass-card p-5">
+        <div className="mb-4 flex items-center gap-2.5">
+          <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-slate-200/80 bg-white/80 text-indigo-600 shadow-sm dark:border-white/[0.1] dark:bg-white/[0.07] dark:text-indigo-300">
+            <Timer className="h-4 w-4" />
+          </div>
+          <div>
+            <h3 className="text-sm font-semibold text-slate-800 dark:text-slate-100">
               重试节奏与限流保护策略
             </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              选择预设探测频率或精细调节 429 冷却与异常止损阈值
+            </p>
           </div>
+        </div>
 
-          <div className="mb-4 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-            {RETRY_TEMPLATES.map((tpl) => {
-              const matched =
-                draft.retry.min_interval_sec === tpl.retry.min_interval_sec &&
-                draft.retry.max_interval_sec === tpl.retry.max_interval_sec;
-              return (
-                <button
-                  key={tpl.key}
-                  type="button"
-                  onClick={() =>
-                    setDraft((prev) => ({
-                      ...prev,
-                      retry: { ...tpl.retry },
-                    }))
-                  }
-                  className={`flex flex-col items-start rounded-xl border p-3 text-left transition-all ${
-                    matched
-                      ? 'border-indigo-500 bg-indigo-500/15'
-                      : 'border-slate-800 bg-slate-950/60 hover:border-slate-700 hover:bg-slate-900'
-                  }`}
-                >
+        {/* Quick Retry Rhythm Preset Tiles */}
+        <div className="mb-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+          {RETRY_TEMPLATES.map((tpl) => {
+            const matched =
+              draft.retry.min_interval_sec === tpl.retry.min_interval_sec &&
+              draft.retry.max_interval_sec === tpl.retry.max_interval_sec;
+            return (
+              <button
+                key={tpl.key}
+                type="button"
+                onClick={() =>
+                  setDraft((prev) => ({
+                    ...prev,
+                    retry: { ...tpl.retry },
+                  }))
+                }
+                className={`flex flex-col items-start rounded-[18px] border p-3.5 text-left transition-all duration-200 ${
+                  matched
+                    ? 'border-indigo-400/80 bg-indigo-50/90 shadow-[0_8px_22px_-10px_rgba(79,70,229,0.35),inset_0_1px_0_rgba(255,255,255,0.95)] dark:border-indigo-400/60 dark:bg-indigo-500/20 dark:shadow-[0_8px_22px_-10px_rgba(99,102,241,0.45)]'
+                    : 'border-slate-200/80 bg-white/65 hover:border-indigo-300/70 hover:bg-white/95 dark:border-white/[0.09] dark:bg-white/[0.04] dark:hover:border-white/20 dark:hover:bg-white/[0.08]'
+                }`}
+              >
+                <div className="flex w-full items-center justify-between gap-2">
                   <span
                     className={`text-xs font-semibold ${
-                      matched ? 'text-indigo-200' : 'text-slate-100'
+                      matched
+                        ? 'text-indigo-700 dark:text-indigo-200'
+                        : 'text-slate-800 dark:text-slate-100'
                     }`}
                   >
                     {tpl.label}
                   </span>
-                  <span className="mt-1 text-[11px] text-slate-400">
-                    {tpl.hint}
-                  </span>
-                </button>
-              );
-            })}
+                  {matched && (
+                    <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-indigo-500 text-white shadow-sm">
+                      <Check className="h-2.5 w-2.5" />
+                    </span>
+                  )}
+                </div>
+                <span className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  {tpl.hint}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Detailed Numeric Inputs */}
+        <div className="glass-inset grid grid-cols-1 gap-4 p-4 sm:grid-cols-2 lg:grid-cols-3">
+          <div>
+            <label className="label-base">最大持续时长（小时）</label>
+            <input
+              type="number"
+              min={1}
+              max={720}
+              value={draft.retry.max_hours}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  retry: {
+                    ...draft.retry,
+                    max_hours: Number(e.target.value),
+                  },
+                })
+              }
+              className="input-base font-mono text-xs"
+            />
           </div>
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            <div>
-              <label className="label-base">最大持续时长（小时）</label>
-              <input
-                type="number"
-                min={1}
-                max={720}
-                value={draft.retry.max_hours}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    retry: {
-                      ...draft.retry,
-                      max_hours: Number(e.target.value),
-                    },
-                  })
-                }
-                className="input-base font-mono text-xs"
-              />
-            </div>
-
-            <div>
-              <label className="label-base">最小探测间隔（秒）</label>
-              <input
-                type="number"
-                min={5}
-                max={3600}
-                value={draft.retry.min_interval_sec}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    retry: {
-                      ...draft.retry,
-                      min_interval_sec: Number(e.target.value),
-                    },
-                  })
-                }
-                className="input-base font-mono text-xs"
-              />
-            </div>
-
-            <div>
-              <label className="label-base">最大探测间隔（秒）</label>
-              <input
-                type="number"
-                min={5}
-                max={7200}
-                value={draft.retry.max_interval_sec}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    retry: {
-                      ...draft.retry,
-                      max_interval_sec: Number(e.target.value),
-                    },
-                  })
-                }
-                className="input-base font-mono text-xs"
-              />
-            </div>
-
-            <div>
-              <label className="label-base">连续 429 止损阈值（次）</label>
-              <input
-                type="number"
-                min={1}
-                max={100}
-                value={draft.retry.max_429_streak}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    retry: {
-                      ...draft.retry,
-                      max_429_streak: Number(e.target.value),
-                    },
-                  })
-                }
-                className="input-base font-mono text-xs"
-              />
-            </div>
-
-            <div>
-              <label className="label-base">429 冷却基准时长（秒）</label>
-              <input
-                type="number"
-                min={30}
-                max={3600}
-                value={draft.retry.backoff_429_base_sec}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    retry: {
-                      ...draft.retry,
-                      backoff_429_base_sec: Number(e.target.value),
-                    },
-                  })
-                }
-                className="input-base font-mono text-xs"
-              />
-            </div>
-
-            <div>
-              <label className="label-base">连续网络异常止损阈值（次）</label>
-              <input
-                type="number"
-                min={1}
-                max={100}
-                value={draft.retry.max_network_error_streak}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    retry: {
-                      ...draft.retry,
-                      max_network_error_streak: Number(e.target.value),
-                    },
-                  })
-                }
-                className="input-base font-mono text-xs"
-              />
-            </div>
+          <div>
+            <label className="label-base">最小探测间隔（秒）</label>
+            <input
+              type="number"
+              min={5}
+              max={3600}
+              value={draft.retry.min_interval_sec}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  retry: {
+                    ...draft.retry,
+                    min_interval_sec: Number(e.target.value),
+                  },
+                })
+              }
+              className="input-base font-mono text-xs"
+            />
           </div>
+
+          <div>
+            <label className="label-base">最大探测间隔（秒）</label>
+            <input
+              type="number"
+              min={5}
+              max={7200}
+              value={draft.retry.max_interval_sec}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  retry: {
+                    ...draft.retry,
+                    max_interval_sec: Number(e.target.value),
+                  },
+                })
+              }
+              className="input-base font-mono text-xs"
+            />
+          </div>
+
+          <div>
+            <label className="label-base">连续 429 止损阈值（次）</label>
+            <input
+              type="number"
+              min={1}
+              max={100}
+              value={draft.retry.max_429_streak}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  retry: {
+                    ...draft.retry,
+                    max_429_streak: Number(e.target.value),
+                  },
+                })
+              }
+              className="input-base font-mono text-xs"
+            />
+          </div>
+
+          <div>
+            <label className="label-base">429 冷却基准时长（秒）</label>
+            <input
+              type="number"
+              min={30}
+              max={3600}
+              value={draft.retry.backoff_429_base_sec}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  retry: {
+                    ...draft.retry,
+                    backoff_429_base_sec: Number(e.target.value),
+                  },
+                })
+              }
+              className="input-base font-mono text-xs"
+            />
+          </div>
+
+          <div>
+            <label className="label-base">连续网络异常止损阈值（次）</label>
+            <input
+              type="number"
+              min={1}
+              max={100}
+              value={draft.retry.max_network_error_streak}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  retry: {
+                    ...draft.retry,
+                    max_network_error_streak: Number(e.target.value),
+                  },
+                })
+              }
+              className="input-base font-mono text-xs"
+            />
+          </div>
+        </div>
+      </section>
+
+      {/* Clean Bottom Action Bar */}
+      <div className="glass-card flex flex-wrap items-center justify-between gap-3 p-4">
+        <div className="flex items-center gap-2.5 text-xs">
+          <span
+            className={`h-2 w-2 shrink-0 rounded-full ${
+              isCreatingNew
+                ? 'bg-indigo-500 dark:bg-indigo-400'
+                : isDirty
+                  ? 'bg-amber-500 dark:bg-amber-400'
+                  : 'bg-emerald-500 dark:bg-emerald-400'
+            }`}
+          />
+          <span className="font-medium text-slate-700 dark:text-slate-200">
+            {isCreatingNew
+              ? '正在编辑新建方案，点击右侧保存即可创建'
+              : isDirty
+                ? '检测到未保存的参数改动'
+                : '当前方案参数与已保存配置一致'}
+          </span>
+          {isEditingActive && (
+            <span className="hidden rounded-full bg-indigo-500/10 px-2 py-0.5 text-[11px] text-indigo-600 sm:inline-block dark:bg-indigo-400/15 dark:text-indigo-300">
+              保存激活方案时将自动热重启运行中的任务
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={handleReset}
+            disabled={saving || (!isCreatingNew && !isDirty)}
+            className="btn-secondary py-2 text-xs"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            还原修改
+          </button>
+          <button
+            type="button"
+            onClick={handleSave}
+            disabled={saving}
+            className="btn-primary px-5 py-2 text-xs"
+          >
+            {saving ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Save className="h-3.5 w-3.5" />
+            )}
+            保存方案
+          </button>
         </div>
       </div>
     </div>

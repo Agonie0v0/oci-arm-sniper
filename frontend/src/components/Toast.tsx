@@ -16,26 +16,34 @@ interface ToastContainerProps {
 
 const KIND_STYLES: Record<
   ToastKind,
-  { border: string; iconBg: string; icon: typeof CheckCircle2 }
+  { border: string; iconWrap: string; icon: typeof CheckCircle2 }
 > = {
   success: {
-    border: 'border-emerald-500/40 bg-slate-900/95',
-    iconBg: 'text-emerald-400',
+    border:
+      'border-emerald-500/30 bg-white/[0.88] dark:border-emerald-400/30 dark:bg-slate-900/[0.84]',
+    iconWrap:
+      'bg-emerald-500/[0.12] text-emerald-600 dark:bg-emerald-400/15 dark:text-emerald-300',
     icon: CheckCircle2,
   },
   error: {
-    border: 'border-rose-500/40 bg-slate-900/95',
-    iconBg: 'text-rose-400',
+    border:
+      'border-rose-500/30 bg-white/[0.88] dark:border-rose-400/30 dark:bg-slate-900/[0.84]',
+    iconWrap:
+      'bg-rose-500/[0.12] text-rose-600 dark:bg-rose-400/15 dark:text-rose-300',
     icon: XCircle,
   },
   warning: {
-    border: 'border-amber-500/40 bg-slate-900/95',
-    iconBg: 'text-amber-400',
+    border:
+      'border-amber-500/30 bg-white/[0.88] dark:border-amber-400/30 dark:bg-slate-900/[0.84]',
+    iconWrap:
+      'bg-amber-500/[0.12] text-amber-600 dark:bg-amber-400/15 dark:text-amber-300',
     icon: AlertTriangle,
   },
   info: {
-    border: 'border-indigo-500/40 bg-slate-900/95',
-    iconBg: 'text-indigo-400',
+    border:
+      'border-indigo-500/30 bg-white/[0.88] dark:border-indigo-400/30 dark:bg-slate-900/[0.84]',
+    iconWrap:
+      'bg-indigo-500/[0.12] text-indigo-600 dark:bg-indigo-400/15 dark:text-indigo-300',
     icon: Info,
   },
 };
@@ -51,13 +59,19 @@ export function ToastContainer({ toasts, onDismiss }: ToastContainerProps) {
         return (
           <div
             key={toast.id}
-            className={`pointer-events-auto flex items-start gap-3 rounded-xl border px-4 py-3 shadow-2xl shadow-black/50 backdrop-blur-md transition-all ${cfg.border}`}
+            className={`pointer-events-auto flex items-start gap-3 rounded-2xl border px-4 py-3 shadow-glass backdrop-blur-2xl transition-all dark:shadow-glass-dark ${cfg.border}`}
           >
-            <Icon className={`mt-0.5 h-5 w-5 shrink-0 ${cfg.iconBg}`} />
+            <span
+              className={`mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-xl ${cfg.iconWrap}`}
+            >
+              <Icon className="h-4 w-4" />
+            </span>
             <div className="min-w-0 flex-1">
-              <p className="text-sm font-medium text-slate-100">{toast.title}</p>
+              <p className="text-sm font-semibold text-slate-800 dark:text-slate-100">
+                {toast.title}
+              </p>
               {toast.detail && (
-                <p className="mt-0.5 break-words text-xs text-slate-400">
+                <p className="mt-0.5 break-words text-xs text-slate-500 dark:text-slate-400">
                   {toast.detail}
                 </p>
               )}
@@ -65,7 +79,7 @@ export function ToastContainer({ toasts, onDismiss }: ToastContainerProps) {
             <button
               type="button"
               onClick={() => onDismiss(toast.id)}
-              className="rounded-md p-1 text-slate-500 transition-colors hover:bg-slate-800 hover:text-slate-200"
+              className="rounded-lg p-1 text-slate-400 transition-colors hover:bg-slate-900/5 hover:text-slate-700 dark:text-slate-500 dark:hover:bg-white/10 dark:hover:text-slate-200"
               aria-label="关闭提示"
             >
               <X className="h-4 w-4" />

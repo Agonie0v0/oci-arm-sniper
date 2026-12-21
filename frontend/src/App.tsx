@@ -1,65 +1,74 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  LayoutDashboard,
-  Sliders,
-  Shield,
+  Activity,
+  AlertTriangle,
   Bell,
+  Check,
+  CheckCircle2,
+  ChevronRight,
+  Clock,
   Cpu,
+  Globe,
   KeyRound,
-  LogOut,
+  LayoutGrid,
   Loader2,
+  LogOut,
+  MessageSquare,
+  Play,
+  Plus,
+  Radar,
+  Send,
+  Server,
+  Shield,
+  ShieldCheck,
+  Sliders,
+  Square,
 } from 'lucide-react';
 import { api, setUnauthorizedHandler } from './api/client';
 import type {
   AuthStatus,
   LogEntry,
+  PreflightResult,
+  Preset,
   SanitizedConfig,
+  SniperState,
   SniperStatus,
 } from './types/api';
+import { useTheme } from './hooks/useTheme';
+import { ThemeToggle } from './components/ThemeToggle';
 import { AuthPage } from './pages/AuthPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { PresetsPage } from './pages/PresetsPage';
 import { AccountPage } from './pages/AccountPage';
 import { NotifyPage } from './pages/NotifyPage';
-import { StatusBadge } from './components/StatusBadge';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
-import { ToastContainer, type ToastItem, type ToastKind } from './components/Toast';
+import {
+  ToastContainer,
+  type ToastItem,
+  type ToastKind,
+} from './components/Toast';
 import type { SseState } from './components/LogTerminal';
+import { formatCountdownMs, formatElapsedFromIso } from './utils/format';
 
-type TabKey = 'dashboard' | 'presets' | 'account' | 'notify';
+export type TabKey = 'dashboard' | 'presets' | 'account' | 'notify';
+type BusyAction = 'start' | 'stop' | 'probe' | 'preflight' | null;
 
-interface NavItem {
+const SEGMENT_TABS: Array<{ key: TabKey; label: string }> = [
+  { key: 'dashboard', label: '概览' },
+  { key: 'presets', label: '预选配置' },
+  { key: 'account', label: 'OCI 凭据' },
+  { key: 'notify', label: '通知中心' },
+];
+
+const DOCK_ITEMS: Array<{
   key: TabKey;
   label: string;
-  desc: string;
-  icon: typeof LayoutDashboard;
-}
-
-const NAV_ITEMS: NavItem[] = [
-  {
-    key: 'dashboard',
-    label: '总控仪表盘',
-    desc: '状态监控、一键抢机与实时日志',
-    icon: LayoutDashboard,
-  },
-  {
-    key: 'presets',
-    label: '预选配置方案',
-    desc: '规格模板、云端资源探测与重试策略',
-    icon: Sliders,
-  },
-  {
-    key: 'account',
-    label: 'OCI 凭据',
-    desc: 'API 密钥解析、私钥管理与连通测试',
-    icon: Shield,
-  },
-  {
-    key: 'notify',
-    label: '通知中心',
-    desc: 'Telegram 与企业微信告警推送',
-    icon: Bell,
-  },
+  icon: typeof LayoutGrid;
+}> = [
+  { key: 'dashboard', label: '概览', icon: LayoutGrid },
+  { key: 'presets', label: '方案', icon: Sliders },
+  { key: 'account', label: '凭据', icon: Shield },
+  { key: 'notify', label: '通知', icon: Bell },
 ];
 
 const INITIAL_SNIPER_STATUS: SniperStatus = {
@@ -86,7 +95,170 @@ function normalizeConfig(cfg: SanitizedConfig): SanitizedConfig {
   };
 }
 
+function getHeaderPillMeta(state: SniperState): {
+  label: string;
+  dotClass: string;
+  pillTint: string;
+  pulse: boolean;
+} {
+  switch (state) {
+    case 'running':
+      return {
+        label: '抢机中',
+        dotClass: 'bg-indigo-500 dark:bg-indigo-400',
+        pillTint:
+          'border-indigo-200/90 bg-indigo-50/80 text-indigo-700 hover:bg-indigo-50 dark:border-indigo-400/30 dark:bg-indigo-500/15 dark:text-indigo-200 dark:hover:bg-indigo-500/20',
+        pulse: true,
+      };
+    case 'cooling_429':
+      return {
+        label: '限流冷却',
+        dotClass: 'bg-amber-500 dark:bg-amber-400',
+        pillTint:
+          'border-amber-200/90 bg-amber-50/80 text-amber-700 hover:bg-amber-50 dark:border-amber-400/30 dark:bg-amber-500/15 dark:text-amber-200 dark:hover:bg-amber-500/20',
+        pulse: true,
+      };
+    case 'succeeded':
+      return {
+        label: '已抢到',
+        dotClass: 'bg-emerald-500 dark:bg-emerald-400',
+        pillTint:
+          'border-emerald-200/90 bg-emerald-50/85 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-400/30 dark:bg-emerald-500/15 dark:text-emerald-200 dark:hover:bg-emerald-500/20',
+        pulse: false,
+      };
+    case 'stopped_error':
+      return {
+        label: '异常止损',
+        dotClass: 'bg-rose-500 dark:bg-rose-400',
+        pillTint:
+          'border-rose-200/90 bg-rose-50/80 text-rose-700 hover:bg-rose-50 dark:border-rose-400/30 dark:bg-rose-500/15 dark:text-rose-200 dark:hover:bg-rose-500/20',
+        pulse: false,
+      };
+    case 'stopped_timeout':
+      return {
+        label: '超时结束',
+        dotClass: 'bg-orange-500 dark:bg-orange-400',
+        pillTint:
+          'border-orange-200/90 bg-orange-50/80 text-orange-700 hover:bg-orange-50 dark:border-orange-400/30 dark:bg-orange-500/15 dark:text-orange-200 dark:hover:bg-orange-500/20',
+        pulse: false,
+      };
+    default:
+      return {
+        label: '空闲待命',
+        dotClass: 'bg-emerald-500 dark:bg-emerald-400',
+        pillTint:
+          'border-emerald-200/80 bg-emerald-50/75 text-emerald-700 hover:bg-white/90 dark:border-emerald-400/25 dark:bg-emerald-500/[0.12] dark:text-emerald-200 dark:hover:bg-emerald-500/20',
+        pulse: false,
+      };
+  }
+}
+
+function getPipelineBadgeMeta(state: SniperState): {
+  label: string;
+  className: string;
+  showCheck: boolean;
+} {
+  switch (state) {
+    case 'succeeded':
+      return {
+        label: '已成功',
+        className:
+          'border-emerald-500/25 bg-emerald-500/[0.12] text-emerald-700 dark:border-emerald-400/30 dark:bg-emerald-500/15 dark:text-emerald-300',
+        showCheck: true,
+      };
+    case 'running':
+      return {
+        label: '探测中',
+        className:
+          'border-indigo-500/25 bg-indigo-500/[0.12] text-indigo-700 dark:border-indigo-400/30 dark:bg-indigo-500/15 dark:text-indigo-300',
+        showCheck: false,
+      };
+    case 'cooling_429':
+      return {
+        label: '冷却中',
+        className:
+          'border-amber-500/25 bg-amber-500/[0.12] text-amber-700 dark:border-amber-400/30 dark:bg-amber-500/15 dark:text-amber-300',
+        showCheck: false,
+      };
+    case 'stopped_error':
+      return {
+        label: '已止损',
+        className:
+          'border-rose-500/25 bg-rose-500/[0.12] text-rose-700 dark:border-rose-400/30 dark:bg-rose-500/15 dark:text-rose-300',
+        showCheck: false,
+      };
+    case 'stopped_timeout':
+      return {
+        label: '已超时',
+        className:
+          'border-orange-500/25 bg-orange-500/[0.12] text-orange-700 dark:border-orange-400/30 dark:bg-orange-500/15 dark:text-orange-300',
+        showCheck: false,
+      };
+    default:
+      return {
+        label: '就绪',
+        className:
+          'border-emerald-500/25 bg-emerald-500/[0.12] text-emerald-700 dark:border-emerald-400/30 dark:bg-emerald-500/15 dark:text-emerald-300',
+        showCheck: true,
+      };
+  }
+}
+
+function getSummaryMeta(state: SniperState): {
+  title: string;
+  desc: string;
+  icon: typeof Cpu;
+  iconClass: string;
+} {
+  switch (state) {
+    case 'running':
+      return {
+        title: '抢机进行中',
+        desc: '按随机抖动间隔轮询可用域，遇到容量不足将自动继续探测。',
+        icon: Radar,
+        iconClass: 'text-indigo-600 dark:text-indigo-300',
+      };
+    case 'cooling_429':
+      return {
+        title: '限流指数退避中',
+        desc: '触发 OCI 429 频率限制，引擎将在退避倒计时结束后自动恢复。',
+        icon: Clock,
+        iconClass: 'text-amber-600 dark:text-amber-300',
+      };
+    case 'succeeded':
+      return {
+        title: '实例已就绪',
+        desc: '目标 ARM 实例已成功创建，可在下方概览面板复制公网 IP 信息。',
+        icon: CheckCircle2,
+        iconClass: 'text-emerald-600 dark:text-emerald-300',
+      };
+    case 'stopped_error':
+      return {
+        title: '异常自动止损',
+        desc: '探测过程中遇到不可恢复错误已停止，请检查日志或凭据配置。',
+        icon: AlertTriangle,
+        iconClass: 'text-rose-600 dark:text-rose-300',
+      };
+    case 'stopped_timeout':
+      return {
+        title: '超时自动结束',
+        desc: '已达到当前方案设定的最大运行时长，可调整参数后再次启动。',
+        icon: Clock,
+        iconClass: 'text-orange-600 dark:text-orange-300',
+      };
+    default:
+      return {
+        title: '空闲待命',
+        desc: '引擎处于就绪状态，点击上方按钮即可启动持续抢机或单次探测。',
+        icon: Cpu,
+        iconClass: 'text-slate-700 dark:text-slate-200',
+      };
+  }
+}
+
 export default function App() {
+  const { mode: themeMode, setMode: setThemeMode } = useTheme();
+
   const [authLoading, setAuthLoading] = useState(true);
   const [authStatus, setAuthStatus] = useState<AuthStatus>({
     initialized: true,
@@ -98,10 +270,28 @@ export default function App() {
   const [status, setStatus] = useState<SniperStatus>(INITIAL_SNIPER_STATUS);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [sseState, setSseState] = useState<SseState>('disconnected');
+  const [preflight, setPreflight] = useState<PreflightResult | null>(null);
+  const [busyAction, setBusyAction] = useState<BusyAction>(null);
+  const [activatingPresetId, setActivatingPresetId] = useState<string | null>(
+    null
+  );
+  const [createNewSignal, setCreateNewSignal] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [passwordModalOpen, setPasswordModalOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const sseRef = useRef<EventSource | null>(null);
+
+  const isRunning =
+    status.state === 'running' || status.state === 'cooling_429';
+
+  const presets = useMemo(() => config?.presets ?? [], [config]);
+  const activePreset = useMemo<Preset | null>(() => {
+    if (!config) return null;
+    return (
+      config.presets.find((p) => p.id === config.active_preset_id) ?? null
+    );
+  }, [config]);
 
   const pushToast = useCallback(
     (kind: ToastKind, title: string, detail?: string) => {
@@ -140,6 +330,14 @@ export default function App() {
     void checkAuthStatus();
     return () => setUnauthorizedHandler(null);
   }, [checkAuthStatus]);
+
+  // 1-second ticker while running to keep elapsed & next-attempt countdown fresh
+  useEffect(() => {
+    if (!isRunning) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [isRunning]);
 
   const refreshConfig = useCallback(async () => {
     try {
@@ -189,7 +387,6 @@ export default function App() {
 
     void bootstrap();
 
-    // SSE connection with graceful reconnect handling
     let reconnectTimer: number | null = null;
 
     const connectSse = () => {
@@ -257,6 +454,137 @@ export default function App() {
     };
   }, [authStatus.authenticated, pushToast]);
 
+  const handleSelectPreset = useCallback(
+    async (preset: Preset) => {
+      if (preset.id === config?.active_preset_id) {
+        setActiveTab('presets');
+        return;
+      }
+      if (activatingPresetId) return;
+
+      setActivatingPresetId(preset.id);
+      try {
+        const res = await api.activatePreset(preset.id);
+        await refreshConfig();
+        try {
+          const latestStatus = await api.getSniperStatus();
+          setStatus(latestStatus);
+        } catch {
+          // status will also sync via SSE
+        }
+        pushToast(
+          'success',
+          `已激活方案「${preset.name}」`,
+          res.restarted ? '运行中的抢机引擎已自动按新方案重启' : undefined
+        );
+      } catch (err) {
+        pushToast(
+          'error',
+          '切换方案失败',
+          err instanceof Error ? err.message : undefined
+        );
+      } finally {
+        setActivatingPresetId(null);
+      }
+    },
+    [activatingPresetId, config?.active_preset_id, pushToast, refreshConfig]
+  );
+
+  const handleAddPreset = useCallback(() => {
+    setCreateNewSignal((n) => n + 1);
+    setActiveTab('presets');
+  }, []);
+
+  const handleStart = useCallback(async () => {
+    setBusyAction('start');
+    try {
+      const next = await api.startSniper();
+      setStatus(next);
+      pushToast(
+        'success',
+        '抢机引擎已启动',
+        activePreset ? `当前方案：${activePreset.name}` : undefined
+      );
+    } catch (err) {
+      pushToast(
+        'error',
+        '启动抢机失败',
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setBusyAction(null);
+    }
+  }, [activePreset, pushToast]);
+
+  const handleStop = useCallback(async () => {
+    setBusyAction('stop');
+    try {
+      const next = await api.stopSniper();
+      setStatus(next);
+      pushToast('info', '已停止抢机任务');
+    } catch (err) {
+      pushToast(
+        'error',
+        '停止抢机失败',
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setBusyAction(null);
+    }
+  }, [pushToast]);
+
+  const handleProbe = useCallback(async () => {
+    setBusyAction('probe');
+    try {
+      const next = await api.probeSniper();
+      setStatus(next);
+      if (next.state === 'succeeded') {
+        pushToast('success', '单次探测成功', '实例已创建，请在概览中查看详情');
+      } else {
+        pushToast('info', '已执行单次探测', '详细输出请查看实时运行日志');
+      }
+    } catch (err) {
+      pushToast(
+        'error',
+        '执行单次探测失败',
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setBusyAction(null);
+    }
+  }, [pushToast]);
+
+  const handlePreflight = useCallback(async () => {
+    setBusyAction('preflight');
+    try {
+      const res = await api.preflight();
+      setPreflight(res);
+      setActiveTab('dashboard');
+      if (res.passed) {
+        pushToast(
+          'success',
+          '配置预检通过',
+          `共 ${res.checks.length} 项检查全部就绪`
+        );
+      } else {
+        const failedCount = res.checks.filter((c) => !c.passed).length;
+        pushToast(
+          'warning',
+          '预检发现待修复项',
+          `有 ${failedCount} 项检查未通过，请在概览页查看详情`
+        );
+      }
+    } catch (err) {
+      pushToast(
+        'error',
+        '执行预检失败',
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setBusyAction(null);
+    }
+  }, [pushToast]);
+
   const handleClearLogs = useCallback(async () => {
     try {
       await api.clearLogs();
@@ -282,6 +610,7 @@ export default function App() {
       setSseState('disconnected');
       setConfig(null);
       setLogs([]);
+      setPreflight(null);
       setStatus(INITIAL_SNIPER_STATUS);
       setAuthStatus({ initialized: true, authenticated: false });
       pushToast('info', '已退出登录');
@@ -290,9 +619,9 @@ export default function App() {
 
   if (authLoading) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-950 text-slate-400">
-        <div className="flex items-center gap-3 text-sm">
-          <Loader2 className="h-5 w-5 animate-spin text-indigo-400" />
+      <div className="aurora-canvas flex items-center justify-center px-4 text-slate-700 dark:text-slate-200">
+        <div className="glass-pill gap-3 px-5 py-3 text-sm font-medium">
+          <Loader2 className="h-4 w-4 animate-spin text-indigo-500 dark:text-indigo-400" />
           正在连接控制台服务...
         </div>
       </div>
@@ -309,16 +638,74 @@ export default function App() {
             setAuthStatus({ initialized: true, authenticated: true });
             pushToast('success', '登录成功', '欢迎回到 OCI ARM Sniper 控制台');
           }}
+          themeMode={themeMode}
+          onThemeChange={setThemeMode}
         />
       </>
     );
   }
 
-  const currentNav =
-    NAV_ITEMS.find((item) => item.key === activeTab) ?? NAV_ITEMS[0];
+  // Computed Hero Pipeline & Spec state
+  const headerPill = getHeaderPillMeta(status.state);
+  const pipelineBadge = getPipelineBadgeMeta(status.state);
+  const summaryMeta = getSummaryMeta(status.state);
+  const SummaryIcon = summaryMeta.icon;
+
+  const ociReady = Boolean(
+    config?.oci.has_private_key && config?.oci.tenancy_ocid
+  );
+  const presetReady = Boolean(
+    activePreset &&
+      activePreset.subnet_id &&
+      activePreset.image_id &&
+      (activePreset.availability_domains?.length ?? 0) > 0
+  );
+  const instanceReady =
+    status.state === 'succeeded' || Boolean(status.result);
+
+  type StepStatus = 'done' | 'active' | 'pending';
+  const pipelineSteps: Array<{ label: string; state: StepStatus }> = [
+    { label: 'OCI 凭据', state: ociReady ? 'done' : 'pending' },
+    { label: '方案配置', state: presetReady ? 'done' : 'pending' },
+    {
+      label: '探测循环',
+      state:
+        status.state === 'succeeded'
+          ? 'done'
+          : isRunning
+            ? 'active'
+            : 'pending',
+    },
+    { label: '实例就绪', state: instanceReady ? 'done' : 'pending' },
+  ];
+
+  const elapsedText = status.started_at
+    ? formatElapsedFromIso(status.started_at, nowMs)
+    : '00:00:00';
+
+  const sseLabel =
+    sseState === 'connected'
+      ? isRunning && status.next_attempt_at
+        ? `实时 · 下次 ${formatCountdownMs(status.next_attempt_at, nowMs)}`
+        : `实时 · ${pipelineBadge.label}`
+      : sseState === 'connecting'
+        ? '重连中...'
+        : '连接断开';
+
+  const sseDotClass =
+    sseState === 'connected'
+      ? 'bg-emerald-500 dark:bg-emerald-400'
+      : sseState === 'connecting'
+        ? 'bg-amber-500 dark:bg-amber-400'
+        : 'bg-rose-500 dark:bg-rose-400';
+
+  const adCount = activePreset?.availability_domains?.length ?? 0;
+  const telegramEnabled = Boolean(config?.notify.telegram.enabled);
+  const wecomEnabled = Boolean(config?.notify.wecom.enabled);
+  const assignPublicIp = Boolean(activePreset?.assign_public_ip);
 
   return (
-    <div className="flex min-h-screen bg-slate-950 text-slate-100">
+    <div className="aurora-canvas pb-28 text-slate-800 dark:text-slate-100">
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       <ChangePasswordModal
         open={passwordModalOpen}
@@ -326,22 +713,579 @@ export default function App() {
         onToast={pushToast}
       />
 
-      {/* Desktop Sidebar */}
-      <aside className="hidden w-64 shrink-0 flex-col border-r border-slate-800/90 bg-slate-950/95 lg:flex">
-        <div className="flex h-16 items-center gap-3 border-b border-slate-800/90 px-5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-indigo-500/30 bg-indigo-500/15 text-indigo-400">
-            <Cpu className="h-5 w-5" />
-          </div>
-          <div className="min-w-0">
-            <div className="truncate text-sm font-bold tracking-tight text-slate-100">
-              OCI ARM Sniper
-            </div>
-            <div className="text-[11px] text-slate-500">Cloud Ops Console</div>
-          </div>
-        </div>
+      {/* Top Minimal Floating Header */}
+      <header className="mx-auto flex h-16 max-w-[1180px] items-center justify-between px-4 sm:px-6">
+        {/* Brand Mark */}
+        <button
+          type="button"
+          onClick={() => setActiveTab('dashboard')}
+          className="group flex items-center gap-2.5 focus:outline-none"
+        >
+          <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 via-blue-500 to-sky-400 text-white shadow-[0_6px_16px_-4px_rgba(79,70,229,0.45)] transition-transform duration-200 group-hover:scale-[1.03]">
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              className="h-[18px] w-[18px]"
+              aria-hidden="true"
+            >
+              <path
+                d="M12 3L4.5 7.3V16.7L12 21L19.5 16.7V7.3L12 3Z"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinejoin="round"
+              />
+              <path
+                d="M8.5 10.5L12 14L15.5 10.5"
+                stroke="currentColor"
+                strokeWidth="2.1"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </span>
+          <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-white">
+            OCI Sniper
+          </span>
+        </button>
 
-        <nav className="flex-1 space-y-1 p-3">
-          {NAV_ITEMS.map((item) => {
+        {/* Header Right Controls */}
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setActiveTab('dashboard')}
+            className={`glass-pill gap-1.5 px-3 py-1.5 text-xs font-medium ${headerPill.pillTint}`}
+            title="前往总控概览"
+          >
+            <span className="relative flex h-2 w-2">
+              {headerPill.pulse && (
+                <span
+                  className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-75 ${headerPill.dotClass}`}
+                />
+              )}
+              <span
+                className={`relative inline-flex h-2 w-2 rounded-full ${headerPill.dotClass}`}
+              />
+            </span>
+            <span>{headerPill.label}</span>
+            <ChevronRight className="h-3.5 w-3.5 opacity-60" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setPasswordModalOpen(true)}
+            className="glass-pill h-9 w-9 justify-center text-slate-600 hover:bg-white hover:text-indigo-600 dark:text-slate-300 dark:hover:bg-slate-800/80 dark:hover:text-indigo-300"
+            title="修改管理员密码"
+            aria-label="修改管理员密码"
+          >
+            <KeyRound className="h-4 w-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="glass-pill h-9 w-9 justify-center text-slate-600 hover:bg-white hover:text-rose-600 dark:text-slate-300 dark:hover:bg-slate-800/80 dark:hover:text-rose-300"
+            title="退出登录"
+            aria-label="退出登录"
+          >
+            <LogOut className="h-4 w-4" />
+          </button>
+
+          <ThemeToggle mode={themeMode} onChange={setThemeMode} />
+        </div>
+      </header>
+
+      {/* Two-Column Asymmetric Workspace */}
+      <div className="mx-auto grid max-w-[1180px] grid-cols-1 gap-5 px-4 pt-2 sm:px-6 lg:grid-cols-[232px_minmax(0,1fr)]">
+        {/* Left Narrow Column: My Presets */}
+        <aside className="space-y-2.5">
+          <div className="flex items-center justify-between px-1.5">
+            <span className="text-xs font-semibold tracking-wide text-slate-700 dark:text-slate-200">
+              我的方案
+            </span>
+            <span className="font-mono text-xs text-slate-400 dark:text-slate-500">
+              {presets.length}
+            </span>
+          </div>
+
+          {presets.length === 0 ? (
+            <div className="glass-card-sm p-4 text-center text-xs text-slate-500 dark:text-slate-400">
+              暂无配置方案，点击下方按钮新建
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-1">
+              {presets.map((preset) => {
+                const isActive = preset.id === config?.active_preset_id;
+                const isActivating = activatingPresetId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => void handleSelectPreset(preset)}
+                    disabled={Boolean(activatingPresetId)}
+                    className={`glass-card-sm group flex w-full items-center gap-2.5 p-3 text-left ${
+                      isActive
+                        ? 'border-indigo-200/80 bg-indigo-100/70 dark:border-indigo-400/35 dark:bg-indigo-500/20'
+                        : 'hover:border-white hover:bg-white/90 dark:hover:border-white/20 dark:hover:bg-slate-900/75'
+                    }`}
+                  >
+                    <div
+                      className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-colors ${
+                        isActive
+                          ? 'bg-indigo-500/15 text-indigo-600 dark:bg-indigo-400/20 dark:text-indigo-200'
+                          : 'bg-indigo-500/10 text-indigo-500 group-hover:bg-indigo-500/15 dark:bg-indigo-400/10 dark:text-indigo-300'
+                      }`}
+                    >
+                      <Server className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[13px] font-semibold text-slate-900 dark:text-white">
+                        {preset.name}
+                      </div>
+                      <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                        {preset.region || 'ap-tokyo-1'} · {preset.ocpus}C{' '}
+                        {preset.memory_in_gbs}G
+                      </div>
+                      <div className="mt-1 flex items-center gap-1.5 text-[11px]">
+                        {isActivating ? (
+                          <>
+                            <Loader2 className="h-3 w-3 animate-spin text-indigo-500 dark:text-indigo-300" />
+                            <span className="text-indigo-600 dark:text-indigo-300">
+                              切换中...
+                            </span>
+                          </>
+                        ) : isActive ? (
+                          <>
+                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400" />
+                            <span className="font-medium text-emerald-700 dark:text-emerald-300">
+                              当前激活
+                            </span>
+                          </>
+                        ) : (
+                          <span className="text-slate-400 dark:text-slate-500">
+                            点击激活方案
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={handleAddPreset}
+            className="flex w-full items-center justify-center gap-1.5 rounded-2xl border border-white/85 bg-white/80 py-2.5 text-xs font-medium text-slate-700 shadow-sm transition-all hover:bg-white active:scale-[0.99] dark:border-white/10 dark:bg-white/[0.07] dark:text-slate-200 dark:hover:bg-white/[0.12]"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            添加方案
+          </button>
+        </aside>
+
+        {/* Right Main Column */}
+        <main className="min-w-0 space-y-4">
+          {/* Top Hero Glass Card */}
+          <section className="glass-card p-5">
+            {/* Hero Top Row */}
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex min-w-0 items-center gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-indigo-500/[0.12] text-indigo-600 ring-1 ring-indigo-500/15 dark:bg-indigo-400/15 dark:text-indigo-300 dark:ring-indigo-400/20">
+                  <Cpu className="h-5 w-5" />
+                </div>
+                <div className="min-w-0">
+                  <h1 className="truncate text-lg font-bold tracking-tight text-slate-900 dark:text-white">
+                    {activePreset?.name || '尚未选择方案'}
+                  </h1>
+                  <p className="truncate text-xs text-slate-500 dark:text-slate-400">
+                    {activePreset
+                      ? `${activePreset.region || config?.oci.region || '未设置区域'} · ${activePreset.shape || 'VM.Standard.A1.Flex'} · ${activePreset.display_name || '未命名实例'}`
+                      : '请在左侧选择已有方案，或点击「添加方案」创建配置'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+                <span className="inline-flex items-center gap-1.5 px-2 py-1 text-xs font-medium text-slate-600 dark:text-slate-300">
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${sseDotClass}`}
+                  />
+                  <span>{sseLabel}</span>
+                </span>
+
+                {!isRunning ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleStart()}
+                    disabled={busyAction !== null || !activePreset}
+                    className="btn-primary !rounded-xl !px-3.5 !py-1.5 !text-xs"
+                  >
+                    {busyAction === 'start' ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Play className="h-3.5 w-3.5 fill-current" />
+                    )}
+                    开始抢机
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handleStop()}
+                    disabled={busyAction !== null}
+                    className="btn-danger !rounded-xl !px-3.5 !py-1.5 !text-xs"
+                  >
+                    {busyAction === 'stop' ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Square className="h-3 w-3 fill-current" />
+                    )}
+                    停止抢机
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => void handleProbe()}
+                  disabled={busyAction !== null || isRunning || !activePreset}
+                  className="btn-secondary !rounded-xl !px-3 !py-1.5 !text-xs"
+                  title="执行单次即时探测"
+                >
+                  {busyAction === 'probe' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Radar className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
+                  )}
+                  立即探测
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handlePreflight()}
+                  disabled={busyAction !== null}
+                  className="btn-secondary !rounded-xl !px-3 !py-1.5 !text-xs"
+                  title="检查凭据与方案配置完整性"
+                >
+                  {busyAction === 'preflight' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                  )}
+                  预检
+                </button>
+              </div>
+            </div>
+
+            {/* Hero Inner 2-Column Insets */}
+            <div className="mt-4 grid grid-cols-1 gap-3.5 lg:grid-cols-12">
+              {/* Left Inset: Pipeline */}
+              <div className="glass-inset flex flex-col justify-between p-4 lg:col-span-7">
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300">
+                      <Activity className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
+                      <span>抢机流水线</span>
+                    </div>
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${pipelineBadge.className}`}
+                    >
+                      {pipelineBadge.showCheck && (
+                        <Check className="h-3 w-3 stroke-[2.5]" />
+                      )}
+                      {pipelineBadge.label}
+                    </span>
+                  </div>
+
+                  <div className="mt-3">
+                    <div className="truncate text-xl font-bold tracking-tight text-slate-900 dark:text-white">
+                      {activePreset?.name || 'OCI ARM 抢机引擎'}
+                    </div>
+                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                      已运行 <span className="font-mono">{elapsedText}</span> ·
+                      累计尝试{' '}
+                      <span className="font-mono">{status.attempts}</span> 次 ·
+                      容量不足{' '}
+                      <span className="font-mono">
+                        {status.capacity_errors}
+                      </span>{' '}
+                      次
+                    </p>
+                  </div>
+
+                  {/* 4-Step Horizontal Stepper */}
+                  <div className="mt-5 px-1">
+                    <div className="flex items-center">
+                      {pipelineSteps.map((step, idx) => {
+                        const isDone = step.state === 'done';
+                        const isStepActive = step.state === 'active';
+                        const nextConnected = idx < pipelineSteps.length - 1;
+                        return (
+                          <div
+                            key={step.label}
+                            className={`flex items-center ${
+                              nextConnected ? 'flex-1' : ''
+                            }`}
+                          >
+                            <div className="relative flex flex-col items-center">
+                              <div
+                                className={`flex h-6 w-6 items-center justify-center rounded-full transition-all ${
+                                  isDone
+                                    ? 'bg-emerald-500 text-white shadow-[0_2px_8px_rgba(16,185,129,0.35)]'
+                                    : isStepActive
+                                      ? status.state === 'cooling_429'
+                                        ? 'bg-amber-500 text-white ring-4 ring-amber-500/20'
+                                        : 'bg-indigo-500 text-white ring-4 ring-indigo-500/20'
+                                      : 'border border-slate-300/90 bg-white/85 text-slate-400 dark:border-white/15 dark:bg-white/[0.07] dark:text-slate-500'
+                                }`}
+                              >
+                                {isDone ? (
+                                  <Check className="h-3.5 w-3.5 stroke-[2.6]" />
+                                ) : isStepActive ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <span className="h-1.5 w-1.5 rounded-full bg-current" />
+                                )}
+                              </div>
+                            </div>
+                            {nextConnected && (
+                              <div
+                                className={`mx-1.5 h-[1.5px] flex-1 rounded-full transition-colors ${
+                                  isDone
+                                    ? 'bg-emerald-400/75 dark:bg-emerald-400/50'
+                                    : 'bg-slate-300/75 dark:bg-white/10'
+                                }`}
+                              />
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <div className="mt-2 grid grid-cols-4 gap-1 text-center text-[11px]">
+                      {pipelineSteps.map((step) => (
+                        <span
+                          key={step.label}
+                          className={`truncate ${
+                            step.state === 'done'
+                              ? 'font-medium text-slate-700 dark:text-slate-200'
+                              : step.state === 'active'
+                                ? 'font-medium text-indigo-600 dark:text-indigo-300'
+                                : 'text-slate-400 dark:text-slate-500'
+                          }`}
+                        >
+                          {step.label}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Bottom 3 Compact Capability Pills */}
+                <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <div className="flex items-center justify-center gap-1.5 rounded-full border border-white/80 bg-white/75 px-2.5 py-1.5 text-[11px] shadow-[inset_0_1px_0_rgba(255,255,255,0.9)] dark:border-white/[0.08] dark:bg-white/[0.05] dark:shadow-none">
+                    <Send
+                      className={`h-3 w-3 shrink-0 ${
+                        telegramEnabled
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-slate-400 dark:text-slate-500'
+                      }`}
+                    />
+                    <span className="text-slate-500 dark:text-slate-400">
+                      Telegram
+                    </span>
+                    <span
+                      className={`font-semibold ${
+                        telegramEnabled
+                          ? 'text-slate-800 dark:text-slate-100'
+                          : 'text-slate-400 dark:text-slate-500'
+                      }`}
+                    >
+                      {telegramEnabled ? '已启用' : '未启用'}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-center gap-1.5 rounded-full border border-white/80 bg-white/75 px-2.5 py-1.5 text-[11px] shadow-[inset_0_1px_0_rgba(255,255,255,0.9)] dark:border-white/[0.08] dark:bg-white/[0.05] dark:shadow-none">
+                    <MessageSquare
+                      className={`h-3 w-3 shrink-0 ${
+                        wecomEnabled
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-slate-400 dark:text-slate-500'
+                      }`}
+                    />
+                    <span className="text-slate-500 dark:text-slate-400">
+                      企业微信
+                    </span>
+                    <span
+                      className={`font-semibold ${
+                        wecomEnabled
+                          ? 'text-slate-800 dark:text-slate-100'
+                          : 'text-slate-400 dark:text-slate-500'
+                      }`}
+                    >
+                      {wecomEnabled ? '已启用' : '未启用'}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-center gap-1.5 rounded-full border border-white/80 bg-white/75 px-2.5 py-1.5 text-[11px] shadow-[inset_0_1px_0_rgba(255,255,255,0.9)] dark:border-white/[0.08] dark:bg-white/[0.05] dark:shadow-none">
+                    <Globe
+                      className={`h-3 w-3 shrink-0 ${
+                        assignPublicIp
+                          ? 'text-indigo-600 dark:text-indigo-400'
+                          : 'text-slate-400 dark:text-slate-500'
+                      }`}
+                    />
+                    <span className="text-slate-500 dark:text-slate-400">
+                      公网 IP
+                    </span>
+                    <span
+                      className={`font-semibold ${
+                        assignPublicIp
+                          ? 'text-slate-800 dark:text-slate-100'
+                          : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      {assignPublicIp ? '自动分配' : '仅内网'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Right Inset: Specs & Cadence */}
+              <div className="glass-inset flex flex-col justify-between p-4 lg:col-span-5">
+                <div>
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300">
+                    <Sliders className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
+                    <span>规格与节奏</span>
+                  </div>
+
+                  <div className="mt-3 flex items-start gap-3">
+                    <div
+                      className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-white/80 bg-white/80 shadow-sm dark:border-white/[0.09] dark:bg-white/[0.06] ${summaryMeta.iconClass}`}
+                    >
+                      <SummaryIcon className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-sm font-bold text-slate-900 dark:text-white">
+                        {summaryMeta.title}
+                      </div>
+                      <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                        {summaryMeta.desc}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <dl className="mt-4 space-y-2 border-t border-slate-200/75 pt-3 text-xs dark:border-white/[0.07]">
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-slate-500 dark:text-slate-400">
+                      目标规格
+                    </dt>
+                    <dd className="font-mono font-medium text-slate-800 dark:text-slate-100">
+                      {activePreset
+                        ? `${activePreset.ocpus} OCPU / ${activePreset.memory_in_gbs} GB / ${activePreset.boot_volume_size_in_gbs} GB`
+                        : '未配置'}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-slate-500 dark:text-slate-400">
+                      探测间隔
+                    </dt>
+                    <dd className="font-mono font-medium text-slate-800 dark:text-slate-100">
+                      {activePreset
+                        ? `${activePreset.retry.min_interval_sec}~${activePreset.retry.max_interval_sec} 秒`
+                        : '—'}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-slate-500 dark:text-slate-400">
+                      429 冷却
+                    </dt>
+                    <dd className="font-mono font-medium text-slate-800 dark:text-slate-100">
+                      {status.rate_limit_hits} 次
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-slate-500 dark:text-slate-400">
+                      可用域 AD
+                    </dt>
+                    <dd className="font-medium text-slate-800 dark:text-slate-100">
+                      {adCount > 0 ? `${adCount} 个已选` : '未配置'}
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+            </div>
+          </section>
+
+          {/* Full-Width Frosted Segmented Tab Bar */}
+          <div role="tablist" aria-label="功能分区" className="glass-segment-track">
+            {SEGMENT_TABS.map((tab) => {
+              const active = activeTab === tab.key;
+              return (
+                <button
+                  key={tab.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setActiveTab(tab.key)}
+                  className={`glass-segment-btn ${
+                    active ? 'glass-segment-btn-active' : ''
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Tab Page Content */}
+          <div>
+            {activeTab === 'dashboard' && (
+              <DashboardPage
+                config={config}
+                status={status}
+                logs={logs}
+                sseState={sseState}
+                preflight={preflight}
+                busyAction={busyAction}
+                onPreflight={handlePreflight}
+                onDismissPreflight={() => setPreflight(null)}
+                onClearLogs={handleClearLogs}
+                onToast={pushToast}
+                onNavigateTab={setActiveTab}
+              />
+            )}
+            {activeTab === 'presets' && (
+              <PresetsPage
+                config={config}
+                createNewSignal={createNewSignal}
+                onRefreshConfig={refreshConfig}
+                onToast={pushToast}
+              />
+            )}
+            {activeTab === 'account' && (
+              <AccountPage
+                config={config}
+                onRefreshConfig={refreshConfig}
+                onToast={pushToast}
+              />
+            )}
+            {activeTab === 'notify' && (
+              <NotifyPage
+                config={config}
+                onRefreshConfig={refreshConfig}
+                onToast={pushToast}
+              />
+            )}
+          </div>
+        </main>
+      </div>
+
+      {/* Bottom Floating Liquid Glass Dock */}
+      <nav
+        aria-label="底部快捷导航"
+        className="fixed bottom-5 left-1/2 z-40 -translate-x-1/2"
+      >
+        <div className="glass-dock">
+          {DOCK_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.key;
             return (
@@ -349,150 +1293,21 @@ export default function App() {
                 key={item.key}
                 type="button"
                 onClick={() => setActiveTab(item.key)}
-                className={`flex w-full items-center gap-3 rounded-xl px-3.5 py-2.5 text-left text-sm font-medium transition-all ${
+                className={`flex flex-col items-center justify-center gap-0.5 rounded-full px-4 py-1.5 transition-all duration-200 ${
                   active
-                    ? 'bg-indigo-600/20 text-indigo-200 ring-1 ring-inset ring-indigo-500/40'
-                    : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200'
+                    ? 'bg-indigo-500/[0.12] text-indigo-600 dark:bg-indigo-400/20 dark:text-indigo-200'
+                    : 'text-slate-600 hover:bg-slate-900/[0.04] hover:text-slate-900 dark:text-slate-400 dark:hover:bg-white/[0.06] dark:hover:text-slate-100'
                 }`}
               >
-                <Icon
-                  className={`h-4 w-4 shrink-0 ${
-                    active ? 'text-indigo-400' : 'text-slate-500'
-                  }`}
-                />
-                <span>{item.label}</span>
+                <Icon className="h-4 w-4" />
+                <span className="text-[11px] font-medium leading-tight">
+                  {item.label}
+                </span>
               </button>
             );
           })}
-        </nav>
-
-        {/* Sidebar Live Status Footer */}
-        <div className="border-t border-slate-800/90 p-4">
-          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3">
-            <div className="mb-2 flex items-center justify-between text-[11px] text-slate-400">
-              <span>引擎实时状态</span>
-              <span className="font-mono text-slate-500">
-                #{status.attempts}
-              </span>
-            </div>
-            <StatusBadge state={status.state} size="sm" />
-            {status.active_preset_name && (
-              <div className="mt-2 truncate text-[11px] text-slate-400">
-                方案：{status.active_preset_name}
-              </div>
-            )}
-          </div>
         </div>
-      </aside>
-
-      {/* Main Content Area */}
-      <div className="flex min-w-0 flex-1 flex-col">
-        {/* Top Header */}
-        <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-slate-950/90 backdrop-blur-md">
-          <div className="flex h-16 items-center justify-between gap-4 px-4 sm:px-6">
-            <div className="flex min-w-0 items-center gap-3">
-              <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-indigo-500/30 bg-indigo-500/15 text-indigo-400 lg:hidden">
-                <Cpu className="h-4 w-4" />
-              </div>
-              <div className="min-w-0">
-                <h1 className="truncate text-base font-semibold text-slate-100">
-                  {currentNav.label}
-                </h1>
-                <p className="hidden truncate text-xs text-slate-400 sm:block">
-                  {currentNav.desc}
-                </p>
-              </div>
-            </div>
-
-            <div className="flex shrink-0 items-center gap-2">
-              <div className="hidden sm:block lg:hidden">
-                <StatusBadge state={status.state} size="sm" />
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setPasswordModalOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/80 px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-slate-700 hover:bg-slate-800 hover:text-white"
-                title="修改管理员密码"
-              >
-                <KeyRound className="h-3.5 w-3.5 text-indigo-400" />
-                <span className="hidden sm:inline">修改密码</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleLogout}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/80 px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-rose-500/40 hover:bg-rose-500/15 hover:text-rose-300"
-                title="退出登录"
-              >
-                <LogOut className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">退出</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Tablet / Mobile Navigation Tabs */}
-          <div className="flex gap-1 overflow-x-auto border-t border-slate-800/80 px-3 py-2 lg:hidden">
-            {NAV_ITEMS.map((item) => {
-              const Icon = item.icon;
-              const active = activeTab === item.key;
-              return (
-                <button
-                  key={item.key}
-                  type="button"
-                  onClick={() => setActiveTab(item.key)}
-                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
-                    active
-                      ? 'bg-indigo-600 text-white'
-                      : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200'
-                  }`}
-                >
-                  <Icon className="h-3.5 w-3.5" />
-                  {item.label}
-                </button>
-              );
-            })}
-          </div>
-        </header>
-
-        {/* Page Container */}
-        <main className="mx-auto w-full max-w-[1440px] flex-1 p-4 sm:p-6">
-          {activeTab === 'dashboard' && (
-            <DashboardPage
-              config={config}
-              status={status}
-              logs={logs}
-              sseState={sseState}
-              onStatusUpdate={setStatus}
-              onRefreshConfig={refreshConfig}
-              onClearLogs={handleClearLogs}
-              onToast={pushToast}
-              onNavigatePresets={() => setActiveTab('presets')}
-            />
-          )}
-          {activeTab === 'presets' && (
-            <PresetsPage
-              config={config}
-              onRefreshConfig={refreshConfig}
-              onToast={pushToast}
-            />
-          )}
-          {activeTab === 'account' && (
-            <AccountPage
-              config={config}
-              onRefreshConfig={refreshConfig}
-              onToast={pushToast}
-            />
-          )}
-          {activeTab === 'notify' && (
-            <NotifyPage
-              config={config}
-              onRefreshConfig={refreshConfig}
-              onToast={pushToast}
-            />
-          )}
-        </main>
-      </div>
+      </nav>
     </div>
   );
 }

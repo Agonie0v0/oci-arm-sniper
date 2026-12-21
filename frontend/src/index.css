@@ -3,58 +3,132 @@
 @tailwind utilities;
 
 @layer base {
-  body {
-    background-color: #020617;
-    color: #f1f5f9;
-    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  :root {
+    --canvas-bg: #eef2f9;
+    --canvas-fg: #182033;
+    --scrollbar-track: rgba(226, 232, 244, 0.6);
+    --scrollbar-thumb: rgba(148, 163, 184, 0.55);
+    --scrollbar-thumb-hover: rgba(100, 116, 139, 0.72);
   }
 
-  /* Custom sleek scrollbars */
+  .dark {
+    --canvas-bg: #0b0f1b;
+    --canvas-fg: #edf2ff;
+    --scrollbar-track: rgba(15, 23, 42, 0.65);
+    --scrollbar-thumb: rgba(71, 85, 105, 0.65);
+    --scrollbar-thumb-hover: rgba(100, 116, 139, 0.85);
+  }
+
+  html,
+  body {
+    min-height: 100%;
+    background-color: var(--canvas-bg);
+    color: var(--canvas-fg);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    transition: background-color 220ms ease, color 220ms ease;
+  }
+
   ::-webkit-scrollbar {
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
   }
 
   ::-webkit-scrollbar-track {
-    background: #0f172a;
+    background: var(--scrollbar-track);
   }
 
   ::-webkit-scrollbar-thumb {
-    background: #334155;
-    border-radius: 4px;
+    background: var(--scrollbar-thumb);
+    border-radius: 9999px;
   }
 
   ::-webkit-scrollbar-thumb:hover {
-    background: #475569;
+    background: var(--scrollbar-thumb-hover);
   }
 }
 
+/* Ambient Liquid Glass Aurora Background Layer */
+.aurora-canvas {
+  position: relative;
+  min-height: 100vh;
+  background-color: var(--canvas-bg);
+  background-image:
+    radial-gradient(ellipse 52% 48% at 14% 26%, rgba(167, 178, 255, 0.30) 0%, rgba(167, 178, 255, 0) 70%),
+    radial-gradient(ellipse 46% 46% at 88% 72%, rgba(112, 224, 206, 0.25) 0%, rgba(112, 224, 206, 0) 72%),
+    radial-gradient(ellipse 48% 36% at 54% 4%, rgba(204, 219, 255, 0.34) 0%, rgba(204, 219, 255, 0) 70%);
+  background-attachment: fixed;
+}
+
+.dark .aurora-canvas {
+  background-image:
+    radial-gradient(ellipse 52% 48% at 12% 22%, rgba(99, 102, 241, 0.22) 0%, rgba(99, 102, 241, 0) 70%),
+    radial-gradient(ellipse 48% 46% at 88% 76%, rgba(20, 184, 166, 0.16) 0%, rgba(20, 184, 166, 0) 72%),
+    radial-gradient(ellipse 44% 34% at 52% 0%, rgba(56, 189, 248, 0.12) 0%, rgba(56, 189, 248, 0) 70%);
+}
+
 @layer components {
+  /* Primary Liquid Glass Card (24px radius, specular edge, soft float) */
+  .glass-card,
   .card {
-    @apply rounded-xl border border-slate-800/90 bg-slate-900/75 backdrop-blur-sm shadow-lg shadow-black/20;
+    @apply rounded-[24px] border border-white/80 bg-white/75 backdrop-blur-2xl shadow-glass transition-colors duration-200 dark:border-white/[0.11] dark:bg-slate-900/55 dark:shadow-glass-dark;
   }
 
+  /* Compact Liquid Glass Card (18px radius for sidebar items & widgets) */
+  .glass-card-sm {
+    @apply rounded-[18px] border border-white/80 bg-white/[0.72] backdrop-blur-2xl shadow-glass transition-all duration-200 dark:border-white/[0.11] dark:bg-slate-900/55 dark:shadow-glass-dark;
+  }
+
+  /* Recessed Inset Panel inside a Glass Card (VoHive IMS / Cellular style) */
+  .glass-inset {
+    @apply rounded-[18px] border border-slate-200/75 bg-slate-100/65 backdrop-blur-md transition-colors duration-200 dark:border-white/[0.08] dark:bg-white/[0.04];
+  }
+
+  /* Soft Pill Capsule (Header status badge, capability chips, theme switcher) */
+  .glass-pill {
+    @apply inline-flex items-center rounded-full border border-white/85 bg-white/75 backdrop-blur-xl shadow-sm transition-colors duration-200 dark:border-white/[0.12] dark:bg-slate-900/65;
+  }
+
+  /* Full-width Frosted Segmented Control Track */
+  .glass-segment-track {
+    @apply flex items-center rounded-[18px] border border-white/75 bg-slate-200/55 p-1 backdrop-blur-xl shadow-inner dark:border-white/[0.09] dark:bg-slate-900/55;
+  }
+
+  .glass-segment-btn {
+    @apply flex-1 rounded-[14px] px-4 py-2 text-center text-sm font-medium text-slate-600 transition-all duration-200 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100;
+  }
+
+  .glass-segment-btn-active {
+    @apply bg-white text-slate-900 shadow-[0_4px_14px_-4px_rgba(30,41,82,0.14),inset_0_1px_0_rgba(255,255,255,0.95)] dark:bg-white/[0.14] dark:text-white dark:shadow-[0_4px_14px_-4px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.16)];
+  }
+
+  /* Floating Bottom Liquid Glass Dock */
+  .glass-dock {
+    @apply flex items-center gap-1 rounded-full border border-white/90 bg-white/[0.78] px-2.5 py-2 backdrop-blur-2xl shadow-dock dark:border-white/[0.15] dark:bg-slate-900/[0.72] dark:shadow-dock-dark;
+  }
+
+  /* Liquid Glass Inputs & Labels */
   .input-base {
-    @apply w-full rounded-lg border border-slate-700/80 bg-slate-950/80 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 transition-colors focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/25 disabled:cursor-not-allowed disabled:opacity-50;
+    @apply w-full rounded-xl border border-slate-200/90 bg-white/85 px-3.5 py-2 text-sm text-slate-800 placeholder-slate-400 shadow-[inset_0_1px_2px_rgba(15,23,42,0.03)] transition-all focus:border-indigo-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 disabled:cursor-not-allowed disabled:opacity-50 dark:border-white/[0.11] dark:bg-slate-950/55 dark:text-slate-100 dark:placeholder-slate-500 dark:focus:border-indigo-400/80 dark:focus:bg-slate-950/80 dark:focus:ring-indigo-400/25;
   }
 
   .label-base {
-    @apply mb-1.5 block text-xs font-medium text-slate-300;
+    @apply mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300;
   }
 
+  /* Tactile Liquid Glass Buttons */
   .btn-primary {
-    @apply inline-flex items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white shadow-sm shadow-indigo-950/50 transition-all hover:bg-indigo-500 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50;
+    @apply inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-b from-indigo-500 to-indigo-600 px-4 py-2 text-sm font-medium text-white shadow-[0_6px_18px_-6px_rgba(79,70,229,0.55),inset_0_1px_0_rgba(255,255,255,0.28)] transition-all hover:from-indigo-400 hover:to-indigo-500 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50;
   }
 
   .btn-secondary {
-    @apply inline-flex items-center justify-center gap-2 rounded-lg border border-slate-700 bg-slate-800/80 px-4 py-2 text-sm font-medium text-slate-200 transition-all hover:border-slate-600 hover:bg-slate-700/80 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50;
+    @apply inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200/90 bg-white/85 px-4 py-2 text-sm font-medium text-slate-700 shadow-sm transition-all hover:border-slate-300 hover:bg-white active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 dark:border-white/[0.12] dark:bg-white/[0.07] dark:text-slate-200 dark:hover:border-white/20 dark:hover:bg-white/[0.12];
   }
 
   .btn-danger {
-    @apply inline-flex items-center justify-center gap-2 rounded-lg border border-rose-500/40 bg-rose-600/90 px-4 py-2 text-sm font-medium text-white transition-all hover:bg-rose-500 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50;
+    @apply inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-b from-rose-500 to-rose-600 px-4 py-2 text-sm font-medium text-white shadow-[0_6px_18px_-6px_rgba(225,29,72,0.5),inset_0_1px_0_rgba(255,255,255,0.24)] transition-all hover:from-rose-400 hover:to-rose-500 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50;
   }
 
   .btn-emerald {
-    @apply inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white shadow-sm shadow-emerald-950/50 transition-all hover:bg-emerald-500 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50;
+    @apply inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-b from-emerald-500 to-emerald-600 px-4 py-2 text-sm font-medium text-white shadow-[0_6px_18px_-6px_rgba(16,185,129,0.5),inset_0_1px_0_rgba(255,255,255,0.25)] transition-all hover:from-emerald-400 hover:to-emerald-500 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50;
   }
 }
