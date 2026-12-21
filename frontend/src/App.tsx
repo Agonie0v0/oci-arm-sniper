@@ -769,28 +769,11 @@ export default function App() {
           onClick={() => setActiveTab('dashboard')}
           className="group flex items-center gap-2.5 focus:outline-none"
         >
-          <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 via-blue-500 to-sky-400 text-white shadow-[0_6px_16px_-4px_rgba(79,70,229,0.45)] transition-transform duration-200 group-hover:scale-[1.03]">
-            <svg
-              viewBox="0 0 24 24"
-              fill="none"
-              className="h-[18px] w-[18px]"
-              aria-hidden="true"
-            >
-              <path
-                d="M12 3L4.5 7.3V16.7L12 21L19.5 16.7V7.3L12 3Z"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinejoin="round"
-              />
-              <path
-                d="M8.5 10.5L12 14L15.5 10.5"
-                stroke="currentColor"
-                strokeWidth="2.1"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-          </span>
+          <img
+            src="/favicon.svg"
+            alt="OCI Sniper"
+            className="h-8 w-8 drop-shadow-[0_4px_10px_rgba(79,70,229,0.28)] transition-transform duration-200 group-hover:scale-[1.06]"
+          />
           <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-white">
             OCI Sniper
           </span>

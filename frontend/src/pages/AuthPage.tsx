@@ -3,7 +3,6 @@ import {
   ShieldCheck,
   Lock,
   Loader2,
-  Cpu,
   ArrowRight,
   Eye,
   EyeOff,
@@ -83,8 +82,12 @@ export function AuthPage({
         <div className="glass-card p-8">
           {/* Brand Header */}
           <div className="mb-7 flex flex-col items-center text-center">
-            <div className="relative mb-4 flex h-14 w-14 items-center justify-center rounded-[18px] border border-white/90 bg-gradient-to-br from-indigo-500 via-indigo-500 to-sky-500 text-white shadow-[0_12px_28px_-8px_rgba(79,70,229,0.55),inset_0_1px_0_rgba(255,255,255,0.45)] dark:border-white/20 dark:shadow-[0_14px_32px_-8px_rgba(79,70,229,0.5),inset_0_1px_0_rgba(255,255,255,0.28)]">
-              <Cpu className="h-7 w-7" />
+            <div className="relative mb-4 flex h-16 w-16 items-center justify-center rounded-[20px] border border-white/85 bg-white/75 shadow-glass backdrop-blur-xl dark:border-white/[0.12] dark:bg-white/[0.06] dark:shadow-glass-dark">
+              <img
+                src="/favicon.svg"
+                alt="OCI ARM Sniper"
+                className="h-11 w-11 drop-shadow-[0_4px_10px_rgba(79,70,229,0.26)]"
+              />
               <span
                 className={`absolute -bottom-1 -right-1 flex h-6 w-6 items-center justify-center rounded-full border-2 border-white shadow-sm dark:border-slate-900 ${
                   initialized
