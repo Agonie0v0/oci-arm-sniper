@@ -74,17 +74,17 @@ docker compose pull && docker compose up -d
 
 ## 安全访问说明
 
-默认 `docker-compose.yml` 仅将端口绑定到宿主机回环地址 `127.0.0.1:8080`，避免管理面板直接暴露在公网 HTTP 下。
+默认 `docker-compose.yml` 将服务映射到宿主机不常见端口 `38472`（且仅绑定回环地址 `127.0.0.1:38472`），避免管理面板直接暴露在公网 HTTP 下。
 
 ### 方式一：SSH 端口转发（最安全，无需域名）
 
 在本地电脑终端执行：
 
 ```bash
-ssh -N -L 8080:127.0.0.1:8080 root@your-debian-server
+ssh -N -L 38472:127.0.0.1:38472 root@your-debian-server
 ```
 
-然后在本地浏览器打开 `http://127.0.0.1:8080`。
+然后在本地浏览器打开 `http://127.0.0.1:38472`。
 
 ### 方式二：Caddy 自动 HTTPS 反向代理（推荐公网访问）
 
@@ -92,7 +92,7 @@ ssh -N -L 8080:127.0.0.1:8080 root@your-debian-server
 
 ```caddyfile
 sniper.example.com {
-    reverse_proxy 127.0.0.1:8080 {
+    reverse_proxy 127.0.0.1:38472 {
         # 关闭缓冲以确保 SSE 实时日志流畅推送
         flush_interval -1
     }
@@ -107,7 +107,7 @@ sudo systemctl reload caddy
 
 ### 方式三：端口直连（仅限受信任内网或已配置防火墙）
 
-如需直接通过服务器 IP 访问，可将 `docker-compose.yml` 中的端口映射修改为 `"8080:8080"`，并务必通过 `ufw` / 云安全组限制来源 IP。
+如需直接通过 `http://服务器IP:38472` 访问，可将 `docker-compose.yml` 中的端口映射修改为 `"38472:8080"`（冒号右侧容器端口 `8080` 保持不变），执行 `docker compose up -d` 重建生效，并务必通过 `ufw` / 云安全组放行 `38472/tcp` 且限制来源 IP。
 
 ---
 

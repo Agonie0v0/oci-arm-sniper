@@ -5,10 +5,11 @@ services:
     container_name: oci-arm-sniper
     restart: unless-stopped
     ports:
-      # 默认仅监听本机回环地址，推荐搭配 SSH 端口转发或 Caddy/Nginx 反向代理访问
-      # 如需局域网或公网直连，可改为：
-      # - "8080:8080"
-      - "127.0.0.1:8080:8080"
+      # 默认映射至不常见宿主机端口 38472（仅监听本机回环地址，推荐搭配 SSH 转发或 Caddy/Nginx HTTPS 反代）
+      # 如需局域网或公网直连（请同步在防火墙/安全组放行 TCP 38472），可改为：
+      # - "38472:8080"
+      # 注意：冒号右侧容器内端口 8080 与下方 LISTEN_ADDR/healthcheck 保持一致，无需改动
+      - "127.0.0.1:38472:8080"
     environment:
       - TZ=Asia/Shanghai
       - LISTEN_ADDR=0.0.0.0:8080
