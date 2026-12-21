@@ -52,6 +52,31 @@ func (a *ociCloudAdapter) FindAliveInstance(ctx context.Context, compartmentID, 
 		Region:             a.region,
 		AvailabilityDomain: inst.AvailabilityDomain,
 		Shape:              inst.Shape,
+		OCPUs:              inst.OCPUs,
+		MemoryInGBs:        inst.MemoryInGBs,
+		PublicIP:           inst.PublicIP,
+		PrivateIP:          inst.PrivateIP,
+		IPv6Address:        inst.IPv6Address,
+	}, nil
+}
+
+func (a *ociCloudAdapter) GetInstanceSummary(ctx context.Context, instanceID string) (*config.SniperResult, error) {
+	inst, err := a.client.GetInstanceSummary(ctx, instanceID)
+	if err != nil {
+		return nil, toAttemptError(err)
+	}
+	if inst == nil {
+		return nil, nil
+	}
+	return &config.SniperResult{
+		InstanceID:         inst.ID,
+		DisplayName:        inst.DisplayName,
+		LifecycleState:     inst.LifecycleState,
+		Region:             a.region,
+		AvailabilityDomain: inst.AvailabilityDomain,
+		Shape:              inst.Shape,
+		OCPUs:              inst.OCPUs,
+		MemoryInGBs:        inst.MemoryInGBs,
 		PublicIP:           inst.PublicIP,
 		PrivateIP:          inst.PrivateIP,
 		IPv6Address:        inst.IPv6Address,
@@ -60,6 +85,14 @@ func (a *ociCloudAdapter) FindAliveInstance(ctx context.Context, compartmentID, 
 
 func (a *ociCloudAdapter) LaunchInstance(ctx context.Context, preset config.Preset, ad string) (*config.SniperResult, error) {
 	res, err := a.client.LaunchInstance(ctx, preset, ad)
+	if err != nil {
+		return nil, toAttemptError(err)
+	}
+	return res, nil
+}
+
+func (a *ociCloudAdapter) UpgradeInstance(ctx context.Context, preset config.Preset) (*config.SniperResult, error) {
+	res, err := a.client.UpgradeInstance(ctx, preset)
 	if err != nil {
 		return nil, toAttemptError(err)
 	}

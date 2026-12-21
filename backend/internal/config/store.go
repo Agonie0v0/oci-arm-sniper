@@ -504,27 +504,38 @@ func ValidatePreset(p Preset) error {
 	if strings.TrimSpace(p.Name) == "" {
 		return errors.New("预设名称不能为空")
 	}
-	if strings.TrimSpace(p.DisplayName) == "" {
+	mode := strings.ToLower(strings.TrimSpace(p.Mode))
+	if mode != "" && mode != PresetModeLaunch && mode != PresetModeUpgrade {
+		return fmt.Errorf("不支持的方案模式: %q", p.Mode)
+	}
+	isUpgrade := mode == PresetModeUpgrade
+	if !isUpgrade && strings.TrimSpace(p.DisplayName) == "" {
 		return errors.New("实例显示名称不能为空")
 	}
 	if strings.TrimSpace(p.Shape) == "" {
 		return errors.New("实例规格 (Shape) 不能为空")
 	}
-	if p.BootVolumeSizeInGBs != 0 && p.BootVolumeSizeInGBs < 50 {
-		return errors.New("引导卷大小不能小于 50 GB")
-	}
-	if p.BootVolumeVpusPerGB != 0 && (p.BootVolumeVpusPerGB < 10 || p.BootVolumeVpusPerGB > 120) {
-		return errors.New("引导卷性能 VPU/GB 需在 10~120 之间")
-	}
-	if ip := strings.TrimSpace(p.PrivateIP); ip != "" {
-		parsed := net.ParseIP(ip)
-		if parsed == nil || parsed.To4() == nil {
-			return errors.New("自定义内网 IPv4 格式无效")
+	if isUpgrade {
+		if p.OCPUs <= 0 || p.MemoryInGBs <= 0 {
+			return errors.New("原地升配目标 OCPU 与内存必须大于 0")
 		}
-	}
-	if strings.TrimSpace(p.CloudInitScript) != "" {
-		if base64.StdEncoding.EncodedLen(len(p.CloudInitScript)) > 30000 {
-			return errors.New("Cloud-Init 初始化脚本过长（Base64 编码后不能超过 30000 字节）")
+	} else {
+		if p.BootVolumeSizeInGBs != 0 && p.BootVolumeSizeInGBs < 50 {
+			return errors.New("引导卷大小不能小于 50 GB")
+		}
+		if p.BootVolumeVpusPerGB != 0 && (p.BootVolumeVpusPerGB < 10 || p.BootVolumeVpusPerGB > 120) {
+			return errors.New("引导卷性能 VPU/GB 需在 10~120 之间")
+		}
+		if ip := strings.TrimSpace(p.PrivateIP); ip != "" {
+			parsed := net.ParseIP(ip)
+			if parsed == nil || parsed.To4() == nil {
+				return errors.New("自定义内网 IPv4 格式无效")
+			}
+		}
+		if strings.TrimSpace(p.CloudInitScript) != "" {
+			if base64.StdEncoding.EncodedLen(len(p.CloudInitScript)) > 30000 {
+				return errors.New("Cloud-Init 初始化脚本过长（Base64 编码后不能超过 30000 字节）")
+			}
 		}
 	}
 	if p.Retry.MinIntervalSec < 60 {
@@ -892,6 +903,13 @@ func clonePresets(in []Preset) []Preset {
 
 func clonePreset(in Preset) Preset {
 	out := in
+	mode := strings.ToLower(strings.TrimSpace(in.Mode))
+	if mode == PresetModeUpgrade {
+		out.Mode = PresetModeUpgrade
+	} else {
+		out.Mode = PresetModeLaunch
+	}
+	out.TargetInstanceID = strings.TrimSpace(in.TargetInstanceID)
 	out.AvailabilityDomains = make([]string, len(in.AvailabilityDomains))
 	copy(out.AvailabilityDomains, in.AvailabilityDomains)
 	out.NsgIDs = make([]string, len(in.NsgIDs))

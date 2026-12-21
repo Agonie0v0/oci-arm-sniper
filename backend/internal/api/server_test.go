@@ -24,12 +24,19 @@ type fakeOCIClient struct {
 	testRes     *oci.TestConnectionResult
 	preflight   *oci.PreflightResult
 	alive       *oci.InstanceSummary
+	instanceSum *oci.InstanceSummary
 	launchRes   *config.SniperResult
 	launchErr   error
+	upgradeRes  *config.SniperResult
+	upgradeErr  error
 }
 
 func (f *fakeOCIClient) FindAliveInstance(_ context.Context, _, _ string) (*oci.InstanceSummary, error) {
 	return f.alive, nil
+}
+
+func (f *fakeOCIClient) GetInstanceSummary(_ context.Context, _ string) (*oci.InstanceSummary, error) {
+	return f.instanceSum, nil
 }
 
 func (f *fakeOCIClient) LaunchInstance(_ context.Context, _ config.Preset, _ string) (*config.SniperResult, error) {
@@ -37,6 +44,13 @@ func (f *fakeOCIClient) LaunchInstance(_ context.Context, _ config.Preset, _ str
 		return nil, f.launchErr
 	}
 	return f.launchRes, nil
+}
+
+func (f *fakeOCIClient) UpgradeInstance(_ context.Context, _ config.Preset) (*config.SniperResult, error) {
+	if f.upgradeErr != nil {
+		return nil, f.upgradeErr
+	}
+	return f.upgradeRes, nil
 }
 
 func (f *fakeOCIClient) WaitForInstanceIP(_ context.Context, _ string, _ time.Duration) (string, string, string, string, error) {

@@ -117,9 +117,11 @@ func (n *fakeNotifier) Messages() []NotifyMessage {
 }
 
 type fakeCloudClient struct {
-	findAliveFn func(ctx context.Context, compartmentID, displayName string) (*config.SniperResult, error)
-	launchFn    func(ctx context.Context, preset config.Preset, ad string) (*config.SniperResult, error)
-	waitIPFn    func(ctx context.Context, instanceID string, timeout time.Duration) (string, string, string, string, error)
+	findAliveFn   func(ctx context.Context, compartmentID, displayName string) (*config.SniperResult, error)
+	getInstanceFn func(ctx context.Context, instanceID string) (*config.SniperResult, error)
+	launchFn      func(ctx context.Context, preset config.Preset, ad string) (*config.SniperResult, error)
+	upgradeFn     func(ctx context.Context, preset config.Preset) (*config.SniperResult, error)
+	waitIPFn      func(ctx context.Context, instanceID string, timeout time.Duration) (string, string, string, string, error)
 }
 
 func (c *fakeCloudClient) FindAliveInstance(ctx context.Context, compartmentID, displayName string) (*config.SniperResult, error) {
@@ -129,9 +131,23 @@ func (c *fakeCloudClient) FindAliveInstance(ctx context.Context, compartmentID, 
 	return nil, nil
 }
 
+func (c *fakeCloudClient) GetInstanceSummary(ctx context.Context, instanceID string) (*config.SniperResult, error) {
+	if c.getInstanceFn != nil {
+		return c.getInstanceFn(ctx, instanceID)
+	}
+	return nil, nil
+}
+
 func (c *fakeCloudClient) LaunchInstance(ctx context.Context, preset config.Preset, ad string) (*config.SniperResult, error) {
 	if c.launchFn != nil {
 		return c.launchFn(ctx, preset, ad)
+	}
+	return nil, &AttemptError{Kind: ErrKindCapacity, StatusCode: 500, Code: "InternalError", Message: "Out of host capacity."}
+}
+
+func (c *fakeCloudClient) UpgradeInstance(ctx context.Context, preset config.Preset) (*config.SniperResult, error) {
+	if c.upgradeFn != nil {
+		return c.upgradeFn(ctx, preset)
 	}
 	return nil, &AttemptError{Kind: ErrKindCapacity, StatusCode: 500, Code: "InternalError", Message: "Out of host capacity."}
 }
@@ -1352,5 +1368,129 @@ func TestAttemptError_FriendlyMessage(t *testing.T) {
 				t.Fatalf("FriendlyMessage() should not contain opc-request-id: %q", got)
 			}
 		})
+	}
+}
+
+func TestEngine_InPlaceUpgradeRetriesCapacityThenSucceeds(t *testing.T) {
+	preset := defaultTestPreset()
+	preset.Mode = config.PresetModeUpgrade
+	preset.TargetInstanceID = "ocid1.instance.oc1.ap-tokyo-1.target"
+	preset.AvailabilityDomains = nil
+	preset.SubnetID = ""
+	preset.ImageID = ""
+	preset.Shape = "VM.Standard.A1.Flex"
+	preset.OCPUs = 4
+	preset.MemoryInGBs = 24
+
+	cfg := newFakeConfigProvider(preset)
+	hub := newSilentLogHub(t)
+	notifier := &fakeNotifier{}
+	clock := newFakeClock(time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC))
+
+	var upgradeCalls atomic.Int32
+	client := &fakeCloudClient{
+		getInstanceFn: func(_ context.Context, id string) (*config.SniperResult, error) {
+			return &config.SniperResult{
+				InstanceID:     id,
+				DisplayName:    "ARM",
+				LifecycleState: "RUNNING",
+				Shape:          "VM.Standard.A1.Flex",
+				OCPUs:          2,
+				MemoryInGBs:    12,
+			}, nil
+		},
+		upgradeFn: func(_ context.Context, p config.Preset) (*config.SniperResult, error) {
+			if upgradeCalls.Add(1) < 3 {
+				return nil, &AttemptError{
+					Kind:       ErrKindCapacity,
+					StatusCode: 500,
+					Code:       "InternalError",
+					Message:    "Out of host capacity.",
+				}
+			}
+			return &config.SniperResult{
+				InstanceID:     p.TargetInstanceID,
+				DisplayName:    "ARM",
+				LifecycleState: "STOPPING",
+				Shape:          p.Shape,
+				OCPUs:          p.OCPUs,
+				MemoryInGBs:    p.MemoryInGBs,
+			}, nil
+		},
+		waitIPFn: func(_ context.Context, _ string, _ time.Duration) (string, string, string, string, error) {
+			return "RUNNING", "168.110.27.54", "10.0.0.174", "2603:c021::1", nil
+		},
+	}
+
+	eng := NewEngine(cfg, hub, notifier, func(_ config.OCIConfig, _ string) (CloudClient, error) {
+		return client, nil
+	})
+	eng.nowFunc = clock.Now
+	eng.sleepFunc = clock.Sleep
+
+	if _, err := eng.Start(); err != nil {
+		t.Fatalf("Start upgrade failed: %v", err)
+	}
+	st := waitUntilStopped(t, eng)
+	if st.State != config.StateSucceeded {
+		t.Fatalf("expected StateSucceeded, got %s (lastError=%q)", st.State, st.LastError)
+	}
+	if st.Attempts != 3 || st.CapacityErrors != 2 {
+		t.Fatalf("expected 3 attempts & 2 capacity errors, got %d / %d", st.Attempts, st.CapacityErrors)
+	}
+	if st.Result == nil || st.Result.OCPUs != 4 || st.Result.MemoryInGBs != 24 || st.Result.IPv6Address != "2603:c021::1" {
+		t.Fatalf("unexpected upgrade result: %+v", st.Result)
+	}
+	msgs := notifier.Messages()
+	if len(msgs) != 1 || !strings.Contains(msgs[0].Title, "原地升级成功") {
+		t.Fatalf("expected upgrade success notification, got %+v", msgs)
+	}
+}
+
+func TestEngine_InPlaceUpgradeSkipsWhenAlreadySatisfied(t *testing.T) {
+	preset := defaultTestPreset()
+	preset.Mode = config.PresetModeUpgrade
+	preset.TargetInstanceID = "ocid1.instance.oc1.ap-tokyo-1.already4c"
+	preset.AvailabilityDomains = nil
+	preset.SubnetID = ""
+	preset.ImageID = ""
+	preset.Shape = "VM.Standard.A1.Flex"
+	preset.OCPUs = 4
+	preset.MemoryInGBs = 24
+
+	cfg := newFakeConfigProvider(preset)
+	hub := newSilentLogHub(t)
+	notifier := &fakeNotifier{}
+
+	var upgradeCalls atomic.Int32
+	client := &fakeCloudClient{
+		getInstanceFn: func(_ context.Context, id string) (*config.SniperResult, error) {
+			return &config.SniperResult{
+				InstanceID:     id,
+				DisplayName:    "ARM",
+				LifecycleState: "RUNNING",
+				Shape:          "VM.Standard.A1.Flex",
+				OCPUs:          4,
+				MemoryInGBs:    24,
+			}, nil
+		},
+		upgradeFn: func(_ context.Context, _ config.Preset) (*config.SniperResult, error) {
+			upgradeCalls.Add(1)
+			return nil, errors.New("should not call upgrade when already satisfied")
+		},
+	}
+
+	eng := NewEngine(cfg, hub, notifier, func(_ config.OCIConfig, _ string) (CloudClient, error) {
+		return client, nil
+	})
+	if _, err := eng.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	st := waitUntilStopped(t, eng)
+	if st.State != config.StateSucceeded {
+		t.Fatalf("expected StateSucceeded, got %s", st.State)
+	}
+	if upgradeCalls.Load() != 0 {
+		t.Fatalf("expected 0 upgrade calls when already 4C/24G, got %d", upgradeCalls.Load())
 	}
 }

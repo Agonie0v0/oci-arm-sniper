@@ -717,3 +717,33 @@ func TestOCIClient_DiscoverCacheAndObserve429(t *testing.T) {
 		t.Fatalf("expected ErrKindRateLimit with positive RetryAfter, got %+v", classified)
 	}
 }
+
+func TestBuildUpdateInstanceRequest(t *testing.T) {
+	req := buildUpdateInstanceRequest(config.Preset{
+		Mode:             config.PresetModeUpgrade,
+		TargetInstanceID: "ocid1.instance.oc1.ap-tokyo-1.demo",
+		Shape:            "VM.Standard.A1.Flex",
+		OCPUs:            4,
+		MemoryInGBs:      24,
+		SSHPublicKey:     "ssh-ed25519 AAAA...should-not-be-sent",
+		CloudInitScript:  "#!/bin/bash\necho no",
+	})
+
+	if req.InstanceId == nil || *req.InstanceId != "ocid1.instance.oc1.ap-tokyo-1.demo" {
+		t.Fatalf("unexpected InstanceId: %v", req.InstanceId)
+	}
+	if req.RequestMetadata.RetryPolicy == nil {
+		t.Fatal("expected NoRetryPolicy on UpdateInstanceRequest")
+	}
+	if req.UpdateInstanceDetails.Shape == nil || *req.UpdateInstanceDetails.Shape != "VM.Standard.A1.Flex" {
+		t.Fatalf("unexpected Shape: %v", req.UpdateInstanceDetails.Shape)
+	}
+	if req.UpdateInstanceDetails.ShapeConfig == nil ||
+		req.UpdateInstanceDetails.ShapeConfig.Ocpus == nil || *req.UpdateInstanceDetails.ShapeConfig.Ocpus != 4 ||
+		req.UpdateInstanceDetails.ShapeConfig.MemoryInGBs == nil || *req.UpdateInstanceDetails.ShapeConfig.MemoryInGBs != 24 {
+		t.Fatalf("unexpected ShapeConfig: %+v", req.UpdateInstanceDetails.ShapeConfig)
+	}
+	if len(req.UpdateInstanceDetails.Metadata) != 0 {
+		t.Fatalf("UpdateInstance must not overwrite instance metadata, got %+v", req.UpdateInstanceDetails.Metadata)
+	}
+}

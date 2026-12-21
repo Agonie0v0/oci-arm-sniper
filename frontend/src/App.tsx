@@ -83,6 +83,8 @@ function normalizeConfig(cfg: SanitizedConfig): SanitizedConfig {
     ...cfg,
     presets: (cfg.presets ?? []).map((p) => ({
       ...p,
+      mode: p.mode === 'upgrade' ? 'upgrade' : 'launch',
+      target_instance_id: p.target_instance_id ?? '',
       availability_domains: Array.isArray(p.availability_domains)
         ? p.availability_domains
         : [],
@@ -750,11 +752,20 @@ export default function App() {
   const ociReady = Boolean(
     config?.oci.has_private_key && config?.oci.tenancy_ocid
   );
+  const isHeroUpgrade = heroPreset?.mode === 'upgrade';
   const presetReady = Boolean(
     heroPreset &&
-      heroPreset.subnet_id &&
-      heroPreset.image_id &&
-      (heroPreset.availability_domains?.length ?? 0) > 0
+      (isHeroUpgrade
+        ? Boolean(
+            heroPreset.target_instance_id &&
+              heroPreset.ocpus > 0 &&
+              heroPreset.memory_in_gbs > 0
+          )
+        : Boolean(
+            heroPreset.subnet_id &&
+              heroPreset.image_id &&
+              (heroPreset.availability_domains?.length ?? 0) > 0
+          ))
   );
   const instanceReady =
     status.state === 'succeeded' || Boolean(status.result);
@@ -947,8 +958,9 @@ export default function App() {
                         {preset.name}
                       </div>
                       <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">
-                        {preset.region || 'ap-tokyo-1'} · {preset.ocpus}C{' '}
-                        {preset.memory_in_gbs}G
+                        {preset.region || 'ap-tokyo-1'} ·{' '}
+                        {preset.mode === 'upgrade' ? '升配 ' : ''}
+                        {preset.ocpus}C {preset.memory_in_gbs}G
                       </div>
                       {(isActivating || isPresetRunning || isSelected) && (
                         <div className="mt-1 flex items-center gap-1.5 text-[11px]">
@@ -1018,12 +1030,19 @@ export default function App() {
                   <Cpu className="h-5 w-5" />
                 </div>
                 <div className="min-w-0">
-                  <h1 className="truncate text-lg font-bold tracking-tight text-slate-900 dark:text-white">
-                    {heroPreset?.name || '尚未选择方案'}
-                  </h1>
+                  <div className="flex items-center gap-2">
+                    <h1 className="truncate text-lg font-bold tracking-tight text-slate-900 dark:text-white">
+                      {heroPreset?.name || '尚未选择方案'}
+                    </h1>
+                    {isHeroUpgrade && (
+                      <span className="shrink-0 rounded-full border border-sky-400/35 bg-sky-500/[0.12] px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:border-sky-400/30 dark:bg-sky-500/20 dark:text-sky-200">
+                        原地升配
+                      </span>
+                    )}
+                  </div>
                   <p className="truncate text-xs text-slate-500 dark:text-slate-400">
                     {heroPreset
-                      ? `${heroPreset.region || config?.oci.region || '未设置区域'} · ${heroPreset.shape || 'VM.Standard.A1.Flex'} · ${heroPreset.display_name || '未命名实例'}`
+                      ? `${heroPreset.region || config?.oci.region || '未设置区域'} · ${heroPreset.shape || 'VM.Standard.A1.Flex'} · ${heroPreset.display_name || (isHeroUpgrade ? '已有实例' : '未命名实例')}`
                       : '请选择或新建方案'}
                   </p>
                 </div>
@@ -1364,7 +1383,9 @@ export default function App() {
                     </dt>
                     <dd className="font-mono font-medium text-slate-800 dark:text-slate-100">
                       {heroPreset
-                        ? `${heroPreset.ocpus} OCPU / ${heroPreset.memory_in_gbs} GB / ${heroPreset.boot_volume_size_in_gbs} GB`
+                        ? isHeroUpgrade
+                          ? `${heroPreset.ocpus} OCPU / ${heroPreset.memory_in_gbs} GB`
+                          : `${heroPreset.ocpus} OCPU / ${heroPreset.memory_in_gbs} GB / ${heroPreset.boot_volume_size_in_gbs} GB`
                         : '未配置'}
                     </dd>
                   </div>
@@ -1388,10 +1409,16 @@ export default function App() {
                   </div>
                   <div className="flex items-center justify-between gap-2">
                     <dt className="text-slate-500 dark:text-slate-400">
-                      可用域 AD
+                      {isHeroUpgrade ? '任务模式' : '可用域 AD'}
                     </dt>
                     <dd className="font-medium text-slate-800 dark:text-slate-100">
-                      {adCount > 0 ? `${adCount} 个已选` : '未配置'}
+                      {isHeroUpgrade
+                        ? heroPreset?.target_instance_id
+                          ? '原地升配已有实例'
+                          : '未选目标实例'
+                        : adCount > 0
+                          ? `${adCount} 个已选`
+                          : '未配置'}
                     </dd>
                   </div>
                 </dl>

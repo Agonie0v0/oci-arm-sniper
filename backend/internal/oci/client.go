@@ -50,16 +50,18 @@ type ImageItem struct {
 	TimeCreated            string `json:"time_created"`
 }
 
-// InstanceSummary summarizes an OCI compute instance and its primary IP addresses.
+// InstanceSummary summarizes an OCI compute instance, its current shape specs, and primary IP addresses.
 type InstanceSummary struct {
-	ID                 string `json:"id"`
-	DisplayName        string `json:"display_name"`
-	LifecycleState     string `json:"lifecycle_state"`
-	Shape              string `json:"shape"`
-	AvailabilityDomain string `json:"availability_domain"`
-	PublicIP           string `json:"public_ip"`
-	PrivateIP          string `json:"private_ip"`
-	IPv6Address        string `json:"ipv6_address,omitempty"`
+	ID                 string  `json:"id"`
+	DisplayName        string  `json:"display_name"`
+	LifecycleState     string  `json:"lifecycle_state"`
+	Shape              string  `json:"shape"`
+	OCPUs              float32 `json:"ocpus,omitempty"`
+	MemoryInGBs        float32 `json:"memory_in_gbs,omitempty"`
+	AvailabilityDomain string  `json:"availability_domain"`
+	PublicIP           string  `json:"public_ip"`
+	PrivateIP          string  `json:"private_ip"`
+	IPv6Address        string  `json:"ipv6_address,omitempty"`
 }
 
 // TestConnectionResult holds the outcome of an OCI connectivity check.
@@ -151,7 +153,9 @@ func (e *LaunchError) Unwrap() error {
 // Client defines the OCI API operations required by the sniping engine and HTTP handlers.
 type Client interface {
 	FindAliveInstance(ctx context.Context, compartmentID, displayName string) (*InstanceSummary, error)
+	GetInstanceSummary(ctx context.Context, instanceID string) (*InstanceSummary, error)
 	LaunchInstance(ctx context.Context, preset config.Preset, ad string) (*config.SniperResult, error)
+	UpgradeInstance(ctx context.Context, preset config.Preset) (*config.SniperResult, error)
 	WaitForInstanceIP(ctx context.Context, instanceID string, timeout time.Duration) (lifecycleState, publicIP, privateIP, ipv6 string, err error)
 	Preflight(ctx context.Context, preset config.Preset) (*PreflightResult, error)
 	TestConnection(ctx context.Context) (*TestConnectionResult, error)
@@ -686,6 +690,117 @@ func (c *ociClient) LaunchInstance(ctx context.Context, preset config.Preset, ad
 	}, nil
 }
 
+func buildUpdateInstanceRequest(preset config.Preset) core.UpdateInstanceRequest {
+	noRetry := common.NoRetryPolicy()
+	details := core.UpdateInstanceDetails{}
+	if shape := strings.TrimSpace(preset.Shape); shape != "" {
+		details.Shape = common.String(shape)
+	}
+	if isFlexShape(preset.Shape, preset.OCPUs, preset.MemoryInGBs) {
+		details.ShapeConfig = &core.UpdateInstanceShapeConfigDetails{
+			Ocpus:       common.Float32(preset.OCPUs),
+			MemoryInGBs: common.Float32(preset.MemoryInGBs),
+		}
+	}
+	return core.UpdateInstanceRequest{
+		InstanceId:            common.String(strings.TrimSpace(preset.TargetInstanceID)),
+		UpdateInstanceDetails: details,
+		RequestMetadata: common.RequestMetadata{
+			RetryPolicy: &noRetry,
+		},
+	}
+}
+
+// GetInstanceSummary fetches current lifecycle state and shape specs for a specific instance ID.
+func (c *ociClient) GetInstanceSummary(ctx context.Context, instanceID string) (*InstanceSummary, error) {
+	id := strings.TrimSpace(instanceID)
+	if id == "" {
+		return nil, ClassifyLaunchError(fmt.Errorf("目标实例 OCID 不能为空"))
+	}
+	if err := c.beforeCall(ctx, CategoryInstanceCheck); err != nil {
+		return nil, ClassifyLaunchError(err)
+	}
+	resp, err := c.compute.GetInstance(ctx, core.GetInstanceRequest{
+		InstanceId: common.String(id),
+	})
+	if err != nil {
+		c.observeErr(err)
+		return nil, ClassifyLaunchError(err)
+	}
+	inst := resp.Instance
+	var ocpus, memGB float32
+	if inst.ShapeConfig != nil {
+		if inst.ShapeConfig.Ocpus != nil {
+			ocpus = *inst.ShapeConfig.Ocpus
+		}
+		if inst.ShapeConfig.MemoryInGBs != nil {
+			memGB = *inst.ShapeConfig.MemoryInGBs
+		}
+	}
+	return &InstanceSummary{
+		ID:                 derefString(inst.Id),
+		DisplayName:        derefString(inst.DisplayName),
+		LifecycleState:     string(inst.LifecycleState),
+		Shape:              derefString(inst.Shape),
+		OCPUs:              ocpus,
+		MemoryInGBs:        memGB,
+		AvailabilityDomain: derefString(inst.AvailabilityDomain),
+	}, nil
+}
+
+// UpgradeInstance attempts a single in-place UpdateInstance shape resize with SDK retries disabled.
+func (c *ociClient) UpgradeInstance(ctx context.Context, preset config.Preset) (*config.SniperResult, error) {
+	if strings.TrimSpace(preset.TargetInstanceID) == "" {
+		return nil, ClassifyLaunchError(fmt.Errorf("未选择要原地升级的目标实例 OCID"))
+	}
+	effectiveRegion, computeClient, _, _, err := c.clientsForRegion(preset.EffectiveRegion(c.region))
+	if err != nil {
+		return nil, ClassifyLaunchError(err)
+	}
+
+	if err := c.beforeCall(ctx, CategoryLaunch); err != nil {
+		return nil, ClassifyLaunchError(err)
+	}
+
+	req := buildUpdateInstanceRequest(preset)
+	resp, err := computeClient.UpdateInstance(ctx, req)
+	if err != nil {
+		c.observeErr(err)
+		return nil, ClassifyLaunchError(err)
+	}
+
+	inst := resp.Instance
+	displayName := derefString(inst.DisplayName)
+	if displayName == "" {
+		displayName = preset.DisplayName
+	}
+	shape := derefString(inst.Shape)
+	if shape == "" {
+		shape = preset.Shape
+	}
+	ocpus := preset.OCPUs
+	memGB := preset.MemoryInGBs
+	if inst.ShapeConfig != nil {
+		if inst.ShapeConfig.Ocpus != nil && *inst.ShapeConfig.Ocpus > 0 {
+			ocpus = *inst.ShapeConfig.Ocpus
+		}
+		if inst.ShapeConfig.MemoryInGBs != nil && *inst.ShapeConfig.MemoryInGBs > 0 {
+			memGB = *inst.ShapeConfig.MemoryInGBs
+		}
+	}
+
+	return &config.SniperResult{
+		InstanceID:         derefString(inst.Id),
+		DisplayName:        displayName,
+		LifecycleState:     string(inst.LifecycleState),
+		Region:             effectiveRegion,
+		AvailabilityDomain: derefString(inst.AvailabilityDomain),
+		Shape:              shape,
+		OCPUs:              ocpus,
+		MemoryInGBs:        memGB,
+	}, nil
+}
+
 // FindAliveInstance returns the first non-terminated/non-terminating instance matching displayName.
 func (c *ociClient) FindAliveInstance(ctx context.Context, compartmentID, displayName string) (*InstanceSummary, error) {
 	effectiveCompartment := strings.TrimSpace(compartmentID)
@@ -935,6 +1050,89 @@ func (c *ociClient) Preflight(ctx context.Context, preset config.Preset) (*Prefl
 			Passed:  true,
 			Message: fmt.Sprintf("认证通过，租户「%s」（区域：%s）", derefString(tenancyResp.Name), effectiveRegion),
 		})
+	}
+
+	// Dedicated 3-step preflight for in-place instance upgrade mode.
+	if preset.IsUpgradeMode() {
+		targetID := strings.TrimSpace(preset.TargetInstanceID)
+		if targetID == "" {
+			checks = append(checks, PreflightCheck{
+				Name:    "目标实例检查",
+				Passed:  false,
+				Message: "尚未选择要原地升级的目标实例，请在预选配置中拉取并选择实例",
+			})
+		} else {
+			var instResp core.GetInstanceResponse
+			err := c.beforeCall(ctx, CategoryPreflight)
+			if err == nil {
+				instResp, err = computeClient.GetInstance(ctx, core.GetInstanceRequest{
+					InstanceId: common.String(targetID),
+				})
+				if err != nil {
+					c.observeErr(err)
+				}
+			}
+			if err != nil {
+				checks = append(checks, PreflightCheck{
+					Name:    "目标实例检查",
+					Passed:  false,
+					Message: fmt.Sprintf("查询目标实例失败：%s", FormatFriendlyError(err)),
+				})
+			} else {
+				inst := instResp.Instance
+				state := inst.LifecycleState
+				var curOCPU, curMem float32
+				if inst.ShapeConfig != nil {
+					if inst.ShapeConfig.Ocpus != nil {
+						curOCPU = *inst.ShapeConfig.Ocpus
+					}
+					if inst.ShapeConfig.MemoryInGBs != nil {
+						curMem = *inst.ShapeConfig.MemoryInGBs
+					}
+				}
+				if state == core.InstanceLifecycleStateTerminated || state == core.InstanceLifecycleStateTerminating {
+					checks = append(checks, PreflightCheck{
+						Name:    "目标实例检查",
+						Passed:  false,
+						Message: fmt.Sprintf("目标实例「%s」当前状态为 %s，无法原地升级", derefString(inst.DisplayName), state),
+					})
+				} else {
+					checks = append(checks, PreflightCheck{
+						Name:    "目标实例检查",
+						Passed:  true,
+						Message: fmt.Sprintf("实例「%s」状态 %s，当前规格 %.0fC / %.0fG", derefString(inst.DisplayName), state, curOCPU, curMem),
+					})
+					if preset.OCPUs <= 0 || preset.MemoryInGBs <= 0 {
+						checks = append(checks, PreflightCheck{
+							Name:    "目标升配规格",
+							Passed:  false,
+							Message: "目标 OCPU 和内存必须大于 0",
+						})
+					} else if curOCPU >= preset.OCPUs && curMem >= preset.MemoryInGBs && strings.EqualFold(derefString(inst.Shape), strings.TrimSpace(preset.Shape)) {
+						checks = append(checks, PreflightCheck{
+							Name:    "目标升配规格",
+							Passed:  false,
+							Message: fmt.Sprintf("实例当前已是 %.0fC / %.0fG，已达到目标规格 %.0fC / %.0fG，无需升级", curOCPU, curMem, preset.OCPUs, preset.MemoryInGBs),
+						})
+					} else {
+						checks = append(checks, PreflightCheck{
+							Name:    "目标升配规格",
+							Passed:  true,
+							Message: fmt.Sprintf("将从 %.0fC / %.0fG 原地升级至 %.0fC / %.0fG（保留数据与 IP，成功时自动重启约 1~2 分钟）", curOCPU, curMem, preset.OCPUs, preset.MemoryInGBs),
+						})
+					}
+				}
+			}
+		}
+
+		allPassed := true
+		for _, chk := range checks {
+			if !chk.Passed {
+				allPassed = false
+				break
+			}
+		}
+		return &PreflightResult{Passed: allPassed, Checks: checks}, nil
 	}
 
 	// 2. Region & Availability Domains
@@ -1325,11 +1523,23 @@ func (c *ociClient) listAliveInstances(
 				pubIP, privIP, _ = c.lookupInstanceIPs(ctx, computeClient, networkClient, compartmentID, instID, category, false)
 			}
 
+			var ocpus, memGB float32
+			if inst.ShapeConfig != nil {
+				if inst.ShapeConfig.Ocpus != nil {
+					ocpus = *inst.ShapeConfig.Ocpus
+				}
+				if inst.ShapeConfig.MemoryInGBs != nil {
+					memGB = *inst.ShapeConfig.MemoryInGBs
+				}
+			}
+
 			instances = append(instances, InstanceSummary{
 				ID:                 instID,
 				DisplayName:        derefString(inst.DisplayName),
 				LifecycleState:     string(inst.LifecycleState),
 				Shape:              derefString(inst.Shape),
+				OCPUs:              ocpus,
+				MemoryInGBs:        memGB,
 				AvailabilityDomain: derefString(inst.AvailabilityDomain),
 				PublicIP:           pubIP,
 				PrivateIP:          privIP,

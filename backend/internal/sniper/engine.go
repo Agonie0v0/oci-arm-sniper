@@ -208,7 +208,9 @@ type ConfigProvider interface {
 // CloudClient abstracts OCI compute operations needed by the sniping engine.
 type CloudClient interface {
 	FindAliveInstance(ctx context.Context, compartmentID, displayName string) (*config.SniperResult, error)
+	GetInstanceSummary(ctx context.Context, instanceID string) (*config.SniperResult, error)
 	LaunchInstance(ctx context.Context, preset config.Preset, ad string) (*config.SniperResult, error)
+	UpgradeInstance(ctx context.Context, preset config.Preset) (*config.SniperResult, error)
 	WaitForInstanceIP(ctx context.Context, instanceID string, timeout time.Duration) (lifecycleState, publicIP, privateIP, ipv6 string, err error)
 }
 
@@ -397,9 +399,15 @@ func (e *Engine) startLocked() (config.SniperStatus, error) {
 	st := cloneStatus(e.status)
 	e.mu.Unlock()
 
-	e.logInfo("启动抢机任务: 方案 [%s]，实例名 [%s]，区域 [%s]，可用区 %v，规格 %s (%.0fC/%.0fG)",
-		preset.Name, preset.DisplayName, effectiveRegion, preset.AvailabilityDomains,
-		preset.Shape, preset.OCPUs, preset.MemoryInGBs)
+	if preset.IsUpgradeMode() {
+		e.logInfo("启动原地升配任务：方案 [%s]，目标实例 [%s]，区域 [%s]，目标规格 %s (%.0fC/%.0fG)",
+			preset.Name, preset.TargetInstanceID, effectiveRegion,
+			preset.Shape, preset.OCPUs, preset.MemoryInGBs)
+	} else {
+		e.logInfo("启动抢机任务: 方案 [%s]，实例名 [%s]，区域 [%s]，可用区 %v，规格 %s (%.0fC/%.0fG)",
+			preset.Name, preset.DisplayName, effectiveRegion, preset.AvailabilityDomains,
+			preset.Shape, preset.OCPUs, preset.MemoryInGBs)
+	}
 	e.broadcastStatus(st)
 
 	go e.runLoop(ctx, client, appCfg.OCI.EffectiveCompartment(), effectiveRegion, preset, now, deadlinePtr, wakeCh, doneCh)
@@ -584,7 +592,6 @@ func (e *Engine) ProbeOnce(ctx context.Context) (config.SniperStatus, error) {
 
 	now := e.nowFunc()
 	compartmentID := appCfg.OCI.EffectiveCompartment()
-	ad := preset.AvailabilityDomains[0]
 
 	e.mu.Lock()
 	e.status.ActivePresetID = preset.ID
@@ -597,6 +604,49 @@ func (e *Engine) ProbeOnce(ctx context.Context) (config.SniperStatus, error) {
 	}
 	e.mu.Unlock()
 
+	if preset.IsUpgradeMode() {
+		e.logInfo("执行单次手动升配探测：方案 [%s]，目标实例 [%s]", preset.Name, preset.TargetInstanceID)
+
+		// 1. Check current instance state & shape.
+		cur, err := client.GetInstanceSummary(ctx, preset.TargetInstanceID)
+		if err != nil {
+			if ctx.Err() != nil {
+				return e.Status(), ctx.Err()
+			}
+			ae := classifyError(err)
+			return e.recordProbeError(ae), nil
+		}
+		if cur != nil {
+			if isTerminalLifecycleState(cur.LifecycleState) {
+				return e.recordProbeError(&AttemptError{
+					Kind:    ErrKindFatal,
+					Message: fmt.Sprintf("目标实例当前状态为 %s，无法原地升级", cur.LifecycleState),
+				}), nil
+			}
+			if isTargetSpecSatisfied(cur, preset) {
+				return e.completeUpgradeAlreadySatisfied(ctx, client, cur, effectiveRegion, preset, now), nil
+			}
+		}
+
+		// 2. Single in-place upgrade attempt.
+		attemptTime := e.nowFunc()
+		e.mu.Lock()
+		e.status.Attempts++
+		e.status.LastAttemptAt = &attemptTime
+		e.mu.Unlock()
+
+		res, err := client.UpgradeInstance(ctx, preset)
+		if err != nil {
+			if ctx.Err() != nil {
+				return e.Status(), ctx.Err()
+			}
+			ae := classifyError(err)
+			return e.recordProbeError(ae), nil
+		}
+		return e.completeUpgradeSuccess(ctx, client, res, effectiveRegion, preset, now), nil
+	}
+
+	ad := preset.AvailabilityDomains[0]
 	e.logInfo("执行单次手动探测: 方案 [%s]，可用区 [%s]", preset.Name, ad)
 
 	// 1. Alive instance check.
@@ -685,6 +735,15 @@ func (e *Engine) validateConfig() (config.AppConfig, config.Preset, error) {
 	if strings.TrimSpace(appCfg.OCI.TenancyOCID) == "" || strings.TrimSpace(appCfg.OCI.KeyFilePath) == "" {
 		return config.AppConfig{}, config.Preset{}, errors.New("OCI 认证配置不完整：请先填写 Tenancy OCID 和 API 私钥文件")
 	}
+	if preset.IsUpgradeMode() {
+		if strings.TrimSpace(preset.TargetInstanceID) == "" {
+			return config.AppConfig{}, config.Preset{}, errors.New("当前原地升配方案尚未选择目标实例，请先在预选配置中拉取并选择已有实例")
+		}
+		if strings.TrimSpace(preset.Shape) == "" || preset.OCPUs <= 0 || preset.MemoryInGBs <= 0 {
+			return config.AppConfig{}, config.Preset{}, errors.New("当前原地升配方案的目标规格（Shape / OCPU / 内存）不完整")
+		}
+		return appCfg, preset, nil
+	}
 	if len(preset.AvailabilityDomains) == 0 {
 		return config.AppConfig{}, config.Preset{}, errors.New("当前方案未配置可用区 (Availability Domains)")
 	}
@@ -752,6 +811,86 @@ func (e *Engine) runLoop(
 
 		// Heartbeat check.
 		e.maybeSendHeartbeat(preset, startedAt, now, &lastHeartbeat)
+
+		if preset.IsUpgradeMode() {
+			// Periodically check whether the target instance has already reached target specs or terminated.
+			if lastAliveCheck.IsZero() || attemptsSinceAliveCheck >= aliveCheckEveryN || now.Sub(lastAliveCheck) >= aliveCheckInterval {
+				cur, err := client.GetInstanceSummary(ctx, preset.TargetInstanceID)
+				if err != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					ae := classifyError(err)
+					if stop := e.handleAttemptError(
+						ctx, wakeCh, ae, preset, "", startedAt, deadline,
+						minIntervalSec, maxIntervalSec, max429, backoff429BaseSec, maxNetStreak,
+						&rateLimitStreak, &networkStreak,
+					); stop {
+						return
+					}
+					continue
+				}
+				if cur != nil {
+					if isTerminalLifecycleState(cur.LifecycleState) {
+						ae := &AttemptError{
+							Kind:    ErrKindFatal,
+							Message: fmt.Sprintf("目标实例当前状态为 %s，无法原地升级", cur.LifecycleState),
+						}
+						e.handleAttemptError(
+							ctx, wakeCh, ae, preset, "", startedAt, deadline,
+							minIntervalSec, maxIntervalSec, max429, backoff429BaseSec, maxNetStreak,
+							&rateLimitStreak, &networkStreak,
+						)
+						return
+					}
+					if isTargetSpecSatisfied(cur, preset) {
+						e.completeUpgradeAlreadySatisfied(ctx, client, cur, effectiveRegion, preset, startedAt)
+						return
+					}
+				}
+				lastAliveCheck = now
+				attemptsSinceAliveCheck = 0
+			}
+
+			attemptAt := e.nowFunc()
+			e.mu.Lock()
+			e.status.State = config.StateRunning
+			e.status.Attempts++
+			e.status.LastAttemptAt = &attemptAt
+			e.status.NextAttemptAt = nil
+			attemptNum := e.status.Attempts
+			st := cloneStatus(e.status)
+			e.mu.Unlock()
+
+			e.broadcastStatus(st)
+			targetLabel := preset.DisplayName
+			if strings.TrimSpace(targetLabel) == "" {
+				targetLabel = preset.TargetInstanceID
+			}
+			e.logInfo("第 %d 次尝试原地升配实例 [%s] (目标规格: %s %.0fC/%.0fG)...",
+				attemptNum, targetLabel, preset.Shape, preset.OCPUs, preset.MemoryInGBs)
+
+			res, err := client.UpgradeInstance(ctx, preset)
+			attemptsSinceAliveCheck++
+			if err == nil {
+				e.completeUpgradeSuccess(ctx, client, res, effectiveRegion, preset, startedAt)
+				return
+			}
+
+			if ctx.Err() != nil {
+				return
+			}
+
+			ae := classifyError(err)
+			if stop := e.handleAttemptError(
+				ctx, wakeCh, ae, preset, "", startedAt, deadline,
+				minIntervalSec, maxIntervalSec, max429, backoff429BaseSec, maxNetStreak,
+				&rateLimitStreak, &networkStreak,
+			); stop {
+				return
+			}
+			continue
+		}
 
 		// Periodically check whether a live instance already exists before launching.
 		if lastAliveCheck.IsZero() || attemptsSinceAliveCheck >= aliveCheckEveryN || now.Sub(lastAliveCheck) >= aliveCheckInterval {
@@ -1227,6 +1366,199 @@ func (e *Engine) completeLaunchSuccess(
 		Title:  "OCI ARM 实例抢机成功",
 		Body:   fmt.Sprintf("方案 [%s] 已成功创建实例！", preset.Name),
 		Fields: launchFields,
+	})
+
+	return st
+}
+
+func isTerminalLifecycleState(state string) bool {
+	return strings.EqualFold(strings.TrimSpace(state), "TERMINATED") ||
+		strings.EqualFold(strings.TrimSpace(state), "TERMINATING")
+}
+
+func isTargetSpecSatisfied(cur *config.SniperResult, preset config.Preset) bool {
+	if cur == nil {
+		return false
+	}
+	if strings.TrimSpace(preset.Shape) != "" && cur.Shape != "" &&
+		!strings.EqualFold(strings.TrimSpace(cur.Shape), strings.TrimSpace(preset.Shape)) {
+		return false
+	}
+	return cur.OCPUs >= preset.OCPUs && cur.MemoryInGBs >= preset.MemoryInGBs
+}
+
+func (e *Engine) completeUpgradeAlreadySatisfied(
+	ctx context.Context,
+	client CloudClient,
+	cur *config.SniperResult,
+	effectiveRegion string,
+	preset config.Preset,
+	startedAt time.Time,
+) config.SniperStatus {
+	res := *cur
+	if res.Region == "" {
+		res.Region = effectiveRegion
+	}
+	if res.DisplayName == "" {
+		res.DisplayName = preset.DisplayName
+	}
+
+	if res.InstanceID != "" && res.PublicIP == "" {
+		if lifecycle, pubIP, privIP, ipv6, err := client.WaitForInstanceIP(ctx, res.InstanceID, 15*time.Second); err == nil {
+			if lifecycle != "" {
+				res.LifecycleState = lifecycle
+			}
+			if pubIP != "" {
+				res.PublicIP = pubIP
+			}
+			if privIP != "" {
+				res.PrivateIP = privIP
+			}
+			if ipv6 != "" {
+				res.IPv6Address = ipv6
+			}
+		}
+	}
+
+	e.mu.Lock()
+	e.status.State = config.StateSucceeded
+	e.status.NextAttemptAt = nil
+	e.status.LastError = ""
+	resCopy := res
+	e.status.Result = &resCopy
+	st := cloneStatus(e.status)
+	e.mu.Unlock()
+
+	e.logSuccess("目标实例 [%s] 已达到目标规格 (%s)，自动停止升配任务",
+		fallbackDash(res.DisplayName), formatSpecs(res))
+	e.broadcastStatus(st)
+
+	fields := [][2]string{
+		{"方案", preset.Name},
+		{"实例名称", fallbackDash(res.DisplayName)},
+		{"实例 ID", res.InstanceID},
+		{"状态", fallbackDash(res.LifecycleState)},
+		{"区域", fallbackDash(res.Region)},
+		{"当前规格", formatSpecs(res)},
+		{"公网 IP", fallbackDash(res.PublicIP)},
+		{"私网 IP", fallbackDash(res.PrivateIP)},
+	}
+	if res.IPv6Address != "" {
+		fields = append(fields, [2]string{"IPv6 地址", res.IPv6Address})
+	}
+	fields = append(fields, [2]string{"耗时", formatDurationCN(e.nowFunc().Sub(startedAt))})
+
+	e.sendNotify(NotifySuccess, NotifyMessage{
+		Event:  NotifySuccess,
+		Title:  "实例已达到目标规格",
+		Body:   fmt.Sprintf("方案 [%s] 检测到目标实例已满足目标配置，任务已自动停止。", preset.Name),
+		Fields: fields,
+	})
+	return st
+}
+
+func (e *Engine) completeUpgradeSuccess(
+	ctx context.Context,
+	client CloudClient,
+	upgraded *config.SniperResult,
+	effectiveRegion string,
+	preset config.Preset,
+	startedAt time.Time,
+) config.SniperStatus {
+	var res config.SniperResult
+	if upgraded != nil {
+		res = *upgraded
+	}
+	if res.InstanceID == "" {
+		res.InstanceID = preset.TargetInstanceID
+	}
+	if res.DisplayName == "" {
+		res.DisplayName = preset.DisplayName
+	}
+	if res.Region == "" {
+		res.Region = effectiveRegion
+	}
+	if res.Shape == "" {
+		res.Shape = preset.Shape
+	}
+	if res.OCPUs == 0 {
+		res.OCPUs = preset.OCPUs
+	}
+	if res.MemoryInGBs == 0 {
+		res.MemoryInGBs = preset.MemoryInGBs
+	}
+
+	e.mu.Lock()
+	e.status.State = config.StateSucceeded
+	e.status.NextAttemptAt = nil
+	e.status.LastError = ""
+	initialCopy := res
+	e.status.Result = &initialCopy
+	st := cloneStatus(e.status)
+	e.mu.Unlock()
+
+	e.logSuccess("原地升配请求已成功提交！目标规格 %s，实例正在自动重启生效（约 1~2 分钟）...", formatSpecs(res))
+	e.broadcastStatus(st)
+
+	if res.InstanceID != "" {
+		lifecycle, pubIP, privIP, ipv6, err := client.WaitForInstanceIP(ctx, res.InstanceID, e.ipWaitTimeout)
+		if err != nil {
+			e.logWarn("升配已成功，但等待实例重启恢复超时（%v），请稍后检查实例状态", err)
+		} else {
+			if lifecycle != "" {
+				res.LifecycleState = lifecycle
+			}
+			if pubIP != "" {
+				res.PublicIP = pubIP
+			}
+			if privIP != "" {
+				res.PrivateIP = privIP
+			}
+			if ipv6 != "" {
+				res.IPv6Address = ipv6
+			}
+			if res.IPv6Address != "" {
+				e.logSuccess("实例原地升级并重启完成：状态 [%s]，规格 [%s]，公网 IP [%s]，IPv6 [%s]",
+					fallbackDash(res.LifecycleState), formatSpecs(res), fallbackDash(res.PublicIP), res.IPv6Address)
+			} else {
+				e.logSuccess("实例原地升级并重启完成：状态 [%s]，规格 [%s]，公网 IP [%s]",
+					fallbackDash(res.LifecycleState), formatSpecs(res), fallbackDash(res.PublicIP))
+			}
+		}
+	}
+
+	e.mu.Lock()
+	finalCopy := res
+	e.status.Result = &finalCopy
+	st = cloneStatus(e.status)
+	e.mu.Unlock()
+
+	e.broadcastStatus(st)
+
+	elapsed := e.nowFunc().Sub(startedAt)
+	fields := [][2]string{
+		{"方案", preset.Name},
+		{"实例名称", fallbackDash(res.DisplayName)},
+		{"实例 ID", res.InstanceID},
+		{"状态", fallbackDash(res.LifecycleState)},
+		{"区域", fallbackDash(res.Region)},
+		{"升级后规格", formatSpecs(res)},
+		{"公网 IP", fallbackDash(res.PublicIP)},
+		{"私网 IP", fallbackDash(res.PrivateIP)},
+	}
+	if res.IPv6Address != "" {
+		fields = append(fields, [2]string{"IPv6 地址", res.IPv6Address})
+	}
+	fields = append(fields,
+		[2]string{"尝试次数", fmt.Sprintf("%d", st.Attempts)},
+		[2]string{"总耗时", formatDurationCN(elapsed)},
+	)
+
+	e.sendNotify(NotifySuccess, NotifyMessage{
+		Event:  NotifySuccess,
+		Title:  "OCI ARM 实例原地升级成功",
+		Body:   fmt.Sprintf("方案 [%s] 已成功原地升级实例配置（数据与 IP 已保留）！", preset.Name),
+		Fields: fields,
 	})
 
 	return st

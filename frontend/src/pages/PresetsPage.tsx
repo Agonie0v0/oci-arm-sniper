@@ -26,6 +26,7 @@ import {
   Disc3,
   ChevronDown,
   Settings2,
+  ArrowUpCircle,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
@@ -90,6 +91,8 @@ function parseNsgIds(raw: string): string[] {
 function clonePreset(p: Preset): Preset {
   return {
     ...p,
+    mode: p.mode === 'upgrade' ? 'upgrade' : 'launch',
+    target_instance_id: p.target_instance_id ?? '',
     availability_domains: [...(p.availability_domains ?? [])],
     boot_volume_vpus_per_gb: p.boot_volume_vpus_per_gb || 10,
     assign_ipv6_ip: Boolean(p.assign_ipv6_ip),
@@ -117,6 +120,8 @@ function serializePreset(p: Preset): string {
   return JSON.stringify({
     name: p.name,
     description: p.description,
+    mode: p.mode === 'upgrade' ? 'upgrade' : 'launch',
+    target_instance_id: p.target_instance_id ?? '',
     display_name: p.display_name,
     region: p.region,
     availability_domains: p.availability_domains ?? [],
@@ -176,6 +181,7 @@ export function PresetsPage({
   const [customRegionMode, setCustomRegionMode] = useState(false);
   const [manualSubnetMode, setManualSubnetMode] = useState(false);
   const [manualImageMode, setManualImageMode] = useState(false);
+  const [manualInstanceMode, setManualInstanceMode] = useState(false);
   const [manualAdInput, setManualAdInput] = useState('');
   const [osFilter, setOsFilter] = useState<OsFilter>('ALL');
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -393,6 +399,7 @@ export function PresetsPage({
       });
       setManualSubnetMode(false);
       setManualImageMode(false);
+      setManualInstanceMode(false);
 
       // Auto-populate empty fields gracefully
       setDraft((prev) => {
@@ -400,6 +407,20 @@ export function PresetsPage({
           ...prev,
           availability_domains: [...(prev.availability_domains ?? [])],
         };
+        if (next.mode === 'upgrade') {
+          const insts = res.instances ?? [];
+          if (!next.target_instance_id && insts.length > 0) {
+            const armInst =
+              insts.find((i) =>
+                (i.shape || '').toLowerCase().includes('a1.flex')
+              ) ?? insts[0];
+            next.target_instance_id = armInst.id;
+            if (!next.display_name || next.display_name === 'oci-arm-node') {
+              next.display_name = armInst.display_name;
+            }
+          }
+          return next;
+        }
         if (next.availability_domains.length === 0 && ads.length > 0) {
           next.availability_domains = [...ads];
         }
@@ -419,12 +440,15 @@ export function PresetsPage({
         return next;
       });
 
+      const instCount = (res.instances ?? []).length;
       onToast(
         'success',
         res.from_cache
           ? `已从本地缓存加载云端资源 (${res.region})`
           : `云端资源拉取完成 (${res.region})`,
-        `发现 ${ads.length} 个 AD、${subnets.length} 个 Subnet、${images.length} 个镜像`
+        draft.mode === 'upgrade'
+          ? `发现 ${instCount} 台存活实例`
+          : `发现 ${ads.length} 个 AD、${subnets.length} 个 Subnet、${images.length} 个镜像、${instCount} 台实例`
       );
     } catch (err) {
       onToast(
@@ -476,11 +500,14 @@ export function PresetsPage({
 
     setSaving(true);
     try {
+      const isUpgrade = draft.mode === 'upgrade';
       const payload: Preset = {
         ...draft,
         name: draft.name.trim(),
         description: draft.description.trim(),
-        display_name: draft.display_name.trim() || 'oci-arm-node',
+        mode: isUpgrade ? 'upgrade' : 'launch',
+        target_instance_id: (draft.target_instance_id ?? '').trim(),
+        display_name: draft.display_name.trim() || (isUpgrade ? draft.name.trim() : 'oci-arm-node'),
         region: draft.region.trim(),
         availability_domains: [...(draft.availability_domains ?? [])],
         shape: draft.shape.trim() || 'VM.Standard.A1.Flex',
@@ -591,6 +618,20 @@ export function PresetsPage({
     () => discovered?.images ?? [],
     [discovered]
   );
+  const discoveredInstances = useMemo(
+    () => discovered?.instances ?? [],
+    [discovered]
+  );
+  const isUpgradeMode = draft.mode === 'upgrade';
+  const hasInstances = discoveredInstances.length > 0;
+  const showInstanceDropdown = hasInstances && !manualInstanceMode;
+  const selectedInstanceObj = useMemo(
+    () =>
+      discoveredInstances.find(
+        (inst) => inst.id === (draft.target_instance_id ?? '')
+      ) ?? null,
+    [discoveredInstances, draft.target_instance_id]
+  );
 
   // Merged AD options (discovered + already chosen)
   const allAdOptions = useMemo(() => {
@@ -699,6 +740,13 @@ export function PresetsPage({
                     ? '新建配置方案'
                     : draft.name || selectedPreset?.name || '未命名方案'}
                 </h2>
+
+                {isUpgradeMode && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-sky-400/40 bg-sky-500/[0.12] px-2.5 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-400/35 dark:bg-sky-500/20 dark:text-sky-200">
+                    <ArrowUpCircle className="h-3 w-3" />
+                    原地升配
+                  </span>
+                )}
 
                 {isEditingRunning && (
                   <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/[0.12] px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:border-emerald-400/30 dark:bg-emerald-500/15 dark:text-emerald-300">
@@ -861,6 +909,7 @@ export function PresetsPage({
                     {preset.name}
                   </span>
                   <span className="rounded-md bg-slate-100/90 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:bg-white/[0.08] dark:text-slate-400">
+                    {preset.mode === 'upgrade' ? '升配 · ' : ''}
                     {preset.region} · {preset.ocpus}C/{preset.memory_in_gbs}G
                   </span>
                 </button>
@@ -870,45 +919,84 @@ export function PresetsPage({
         </div>
       </section>
 
-      {/* Section 1: Basic Info */}
+      {/* Section 1: Basic Info & Mode */}
       <section className="glass-card p-5">
-        <div className="mb-4 flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-slate-200/80 bg-white/80 text-indigo-600 shadow-sm dark:border-white/[0.1] dark:bg-white/[0.07] dark:text-indigo-300">
-            <SlidersHorizontal className="h-4 w-4" />
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-slate-200/80 bg-white/80 text-indigo-600 shadow-sm dark:border-white/[0.1] dark:bg-white/[0.07] dark:text-indigo-300">
+              <SlidersHorizontal className="h-4 w-4" />
+            </div>
+            <div>
+              <h3 className="text-sm font-semibold text-slate-800 dark:text-slate-100">
+                基本信息与模式
+              </h3>
+            </div>
           </div>
-          <div>
-            <h3 className="text-sm font-semibold text-slate-800 dark:text-slate-100">
-              基本信息
-            </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              定义方案识别名称与创建到 OCI 后的实例显示名称
-            </p>
+
+          {/* Preset Mode Switcher */}
+          <div className="glass-segment-track !w-auto !grid-cols-2">
+            <button
+              type="button"
+              onClick={() => setDraft((prev) => ({ ...prev, mode: 'launch' }))}
+              className={`glass-segment-btn !px-3.5 !py-1.5 !text-xs ${
+                !isUpgradeMode ? 'glass-segment-btn-active' : ''
+              }`}
+            >
+              新建实例
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setDraft((prev) => ({
+                  ...prev,
+                  mode: 'upgrade',
+                  ocpus: prev.ocpus < 4 ? 4 : prev.ocpus,
+                  memory_in_gbs: prev.memory_in_gbs < 24 ? 24 : prev.memory_in_gbs,
+                }))
+              }
+              className={`glass-segment-btn inline-flex items-center justify-center gap-1 !px-3.5 !py-1.5 !text-xs ${
+                isUpgradeMode ? 'glass-segment-btn-active' : ''
+              }`}
+            >
+              <ArrowUpCircle className="h-3.5 w-3.5" />
+              原地升级已有实例
+            </button>
           </div>
         </div>
 
-        <div className="glass-inset grid grid-cols-1 gap-4 p-4 md:grid-cols-3">
+        <div
+          className={`glass-inset grid grid-cols-1 gap-4 p-4 ${
+            isUpgradeMode ? 'md:grid-cols-2' : 'md:grid-cols-3'
+          }`}
+        >
           <div>
             <label className="label-base">方案名称 *</label>
             <input
               type="text"
               value={draft.name}
               onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-              placeholder="例如：东京 ARM 2C12G 主力"
+              placeholder={
+                isUpgradeMode
+                  ? '例如：东京 ARM 原地升级 4C24G'
+                  : '例如：东京 ARM 2C12G 主力'
+              }
               className="input-base"
             />
           </div>
-          <div>
-            <label className="label-base">OCI 实例显示名称</label>
-            <input
-              type="text"
-              value={draft.display_name}
-              onChange={(e) =>
-                setDraft({ ...draft, display_name: e.target.value })
-              }
-              placeholder="oci-arm-node"
-              className="input-base font-mono text-xs"
-            />
-          </div>
+          {!isUpgradeMode && (
+            <div>
+              <label className="label-base">OCI 实例显示名称</label>
+              <input
+                type="text"
+                value={draft.display_name}
+                onChange={(e) =>
+                  setDraft({ ...draft, display_name: e.target.value })
+                }
+                placeholder="oci-arm-node"
+                className="input-base font-mono text-xs"
+              />
+            </div>
+          )}
           <div>
             <label className="label-base">备注描述（可选）</label>
             <input
@@ -933,7 +1021,7 @@ export function PresetsPage({
             </div>
             <div>
               <h3 className="text-sm font-semibold text-slate-800 dark:text-slate-100">
-                计算规格
+                {isUpgradeMode ? '目标升级规格' : '计算规格'}
               </h3>
             </div>
           </div>
@@ -944,8 +1032,16 @@ export function PresetsPage({
         </div>
 
         {/* Quick Hardware Spec Selectable Tiles */}
-        <div className="mb-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          {SPEC_TEMPLATES.map((tpl) => {
+        <div
+          className={`mb-4 grid grid-cols-1 gap-3 sm:grid-cols-2 ${
+            isUpgradeMode ? 'lg:grid-cols-3' : 'lg:grid-cols-4'
+          }`}
+        >
+          {SPEC_TEMPLATES.filter((tpl) =>
+            isUpgradeMode
+              ? tpl.shape === 'VM.Standard.A1.Flex' && tpl.ocpus >= 2
+              : tpl.key !== 'arm-3c18g'
+          ).map((tpl) => {
             const matched =
               draft.shape === tpl.shape &&
               draft.ocpus === tpl.ocpus &&
@@ -960,7 +1056,9 @@ export function PresetsPage({
                     shape: tpl.shape,
                     ocpus: tpl.ocpus,
                     memory_in_gbs: tpl.memory_in_gbs,
-                    boot_volume_size_in_gbs: tpl.boot_volume_size_in_gbs,
+                    boot_volume_size_in_gbs: isUpgradeMode
+                      ? prev.boot_volume_size_in_gbs
+                      : tpl.boot_volume_size_in_gbs,
                   }))
                 }
                 className={`group flex flex-col items-start justify-between rounded-[18px] border p-3.5 text-left transition-all duration-200 ${
@@ -989,7 +1087,9 @@ export function PresetsPage({
                   {tpl.badge}
                 </span>
                 <div className="mt-2.5 inline-flex items-center gap-1 rounded-lg bg-slate-100/90 px-2 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-white/[0.07] dark:text-slate-300">
-                  {tpl.ocpus}C · {tpl.memory_in_gbs}G · {tpl.boot_volume_size_in_gbs}G
+                  {isUpgradeMode
+                    ? `${tpl.ocpus}C · ${tpl.memory_in_gbs}G`
+                    : `${tpl.ocpus}C · ${tpl.memory_in_gbs}G · ${tpl.boot_volume_size_in_gbs}G`}
                 </div>
               </button>
             );
@@ -1010,7 +1110,9 @@ export function PresetsPage({
           </div>
 
           <div>
-            <label className="label-base">OCPU 核心数</label>
+            <label className="label-base">
+              {isUpgradeMode ? '目标 OCPU 核心数' : 'OCPU 核心数'}
+            </label>
             <input
               type="number"
               min={1}
@@ -1025,7 +1127,9 @@ export function PresetsPage({
           </div>
 
           <div>
-            <label className="label-base">内存 (GB)</label>
+            <label className="label-base">
+              {isUpgradeMode ? '目标内存 (GB)' : '内存 (GB)'}
+            </label>
             <input
               type="number"
               min={1}
@@ -1039,104 +1143,324 @@ export function PresetsPage({
             />
           </div>
 
-          <div className="lg:col-span-2">
-            <label className="label-base">引导卷 (GB)</label>
-            <input
-              type="number"
-              min={47}
-              max={2048}
-              step={1}
-              value={draft.boot_volume_size_in_gbs}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  boot_volume_size_in_gbs: Number(e.target.value),
-                })
-              }
-              className="input-base font-mono text-xs"
-            />
-          </div>
+          {!isUpgradeMode && (
+            <>
+              <div className="lg:col-span-2">
+                <label className="label-base">引导卷 (GB)</label>
+                <input
+                  type="number"
+                  min={47}
+                  max={2048}
+                  step={1}
+                  value={draft.boot_volume_size_in_gbs}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      boot_volume_size_in_gbs: Number(e.target.value),
+                    })
+                  }
+                  className="input-base font-mono text-xs"
+                />
+              </div>
 
-          <div className="lg:col-span-2">
-            <label className="label-base">引导卷性能 (VPU/GB)</label>
-            <select
-              value={draft.boot_volume_vpus_per_gb || 10}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  boot_volume_vpus_per_gb: Number(e.target.value),
-                })
-              }
-              className="input-base text-xs"
-            >
-              {VPU_OPTIONS.map((opt) => (
-                <option
-                  key={opt.value}
-                  value={opt.value}
-                  className={OPTION_CLASS}
+              <div className="lg:col-span-2">
+                <label className="label-base">引导卷性能 (VPU/GB)</label>
+                <select
+                  value={draft.boot_volume_vpus_per_gb || 10}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      boot_volume_vpus_per_gb: Number(e.target.value),
+                    })
+                  }
+                  className="input-base text-xs"
                 >
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </div>
+                  {VPU_OPTIONS.map((opt) => (
+                    <option
+                      key={opt.value}
+                      value={opt.value}
+                      className={OPTION_CLASS}
+                    >
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </>
+          )}
         </div>
 
-        {/* Assign Public IPv4 & IPv6 Switches */}
-        <div className="mt-3.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div className="glass-inset flex items-center justify-between gap-4 px-4 py-3">
-            <div className="text-xs font-medium text-slate-800 dark:text-slate-100">
-              自动分配公网 IPv4
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={draft.assign_public_ip}
-              onClick={() =>
-                setDraft({ ...draft, assign_public_ip: !draft.assign_public_ip })
-              }
-              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 ${
-                draft.assign_public_ip
-                  ? 'border-indigo-500 bg-indigo-500'
-                  : 'border-slate-300 bg-slate-200 dark:border-white/15 dark:bg-white/10'
-              }`}
-            >
-              <span
-                className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform duration-200 ${
-                  draft.assign_public_ip ? 'translate-x-5' : 'translate-x-1'
+        {/* Assign Public IPv4 & IPv6 Switches (Launch mode only) */}
+        {!isUpgradeMode && (
+          <div className="mt-3.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="glass-inset flex items-center justify-between gap-4 px-4 py-3">
+              <div className="text-xs font-medium text-slate-800 dark:text-slate-100">
+                自动分配公网 IPv4
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={draft.assign_public_ip}
+                onClick={() =>
+                  setDraft({ ...draft, assign_public_ip: !draft.assign_public_ip })
+                }
+                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 ${
+                  draft.assign_public_ip
+                    ? 'border-indigo-500 bg-indigo-500'
+                    : 'border-slate-300 bg-slate-200 dark:border-white/15 dark:bg-white/10'
                 }`}
-              />
-            </button>
-          </div>
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform duration-200 ${
+                    draft.assign_public_ip ? 'translate-x-5' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
 
-          <div className="glass-inset flex items-center justify-between gap-4 px-4 py-3">
-            <div className="text-xs font-medium text-slate-800 dark:text-slate-100">
-              自动分配 IPv6
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={draft.assign_ipv6_ip}
-              onClick={() =>
-                setDraft({ ...draft, assign_ipv6_ip: !draft.assign_ipv6_ip })
-              }
-              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 ${
-                draft.assign_ipv6_ip
-                  ? 'border-indigo-500 bg-indigo-500'
-                  : 'border-slate-300 bg-slate-200 dark:border-white/15 dark:bg-white/10'
-              }`}
-            >
-              <span
-                className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform duration-200 ${
-                  draft.assign_ipv6_ip ? 'translate-x-5' : 'translate-x-1'
+            <div className="glass-inset flex items-center justify-between gap-4 px-4 py-3">
+              <div className="text-xs font-medium text-slate-800 dark:text-slate-100">
+                自动分配 IPv6
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={draft.assign_ipv6_ip}
+                onClick={() =>
+                  setDraft({ ...draft, assign_ipv6_ip: !draft.assign_ipv6_ip })
+                }
+                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 ${
+                  draft.assign_ipv6_ip
+                    ? 'border-indigo-500 bg-indigo-500'
+                    : 'border-slate-300 bg-slate-200 dark:border-white/15 dark:bg-white/10'
                 }`}
-              />
-            </button>
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform duration-200 ${
+                    draft.assign_ipv6_ip ? 'translate-x-5' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
           </div>
-        </div>
+        )}
       </section>
 
-      {/* Section 3: Cloud Resource Discovery (Region / AD / FD / Subnet / Image) */}
+      {/* Section 3 (Upgrade Mode): Target Region & Instance Picker */}
+      {isUpgradeMode && (
+        <section className="glass-card p-5">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-slate-200/80 bg-white/80 text-emerald-600 shadow-sm dark:border-white/[0.1] dark:bg-white/[0.07] dark:text-emerald-300">
+                <ArrowUpCircle className="h-4 w-4" />
+              </div>
+              <div>
+                <h3 className="text-sm font-semibold text-slate-800 dark:text-slate-100">
+                  选择要原地升级的目标实例
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  保留系统、数据与 IPv4/IPv6；升配成功时实例将自动重启约 1~2 分钟
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleDiscover(false)}
+                disabled={discovering}
+                className="btn-emerald"
+              >
+                {discovering && !discoveringForce ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Radar className="h-4 w-4" />
+                )}
+                拉取云端实例
+              </button>
+              {discovered && (
+                <button
+                  type="button"
+                  onClick={() => void handleDiscover(true)}
+                  disabled={discovering}
+                  className="btn-secondary !px-3 !py-2 !text-xs"
+                >
+                  {discovering && discoveringForce ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  )}
+                  强制刷新
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="glass-inset grid grid-cols-1 gap-4 p-4 md:grid-cols-2">
+            <div>
+              <div className="mb-1.5 flex items-center justify-between">
+                <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                  实例所在区域 (Region)
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setCustomRegionMode((v) => !v)}
+                  className="text-[11px] font-medium text-indigo-600 transition-colors hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300"
+                >
+                  {customRegionMode ? '切换常用列表' : '自定义输入'}
+                </button>
+              </div>
+              {customRegionMode ? (
+                <input
+                  type="text"
+                  value={draft.region}
+                  onChange={(e) =>
+                    setDraft({ ...draft, region: e.target.value })
+                  }
+                  placeholder="例如：ap-tokyo-1"
+                  className="input-base font-mono text-xs"
+                />
+              ) : (
+                <select
+                  value={
+                    COMMON_OCI_REGIONS.some((r) => r.code === draft.region)
+                      ? draft.region
+                      : ''
+                  }
+                  onChange={(e) =>
+                    setDraft({ ...draft, region: e.target.value })
+                  }
+                  className="input-base text-xs"
+                >
+                  {!COMMON_OCI_REGIONS.some(
+                    (r) => r.code === draft.region
+                  ) && (
+                    <option value="" className={OPTION_CLASS}>
+                      {draft.region || '请选择区域...'}
+                    </option>
+                  )}
+                  {COMMON_OCI_REGIONS.map((r) => (
+                    <option
+                      key={r.code}
+                      value={r.code}
+                      className={OPTION_CLASS}
+                    >
+                      {r.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+
+            <div>
+              <div className="mb-1.5 flex items-center justify-between">
+                <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                  目标实例 *
+                </label>
+                {hasInstances && (
+                  <button
+                    type="button"
+                    onClick={() => setManualInstanceMode((v) => !v)}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 transition-colors hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300"
+                  >
+                    {showInstanceDropdown ? (
+                      <>
+                        <Edit3 className="h-3 w-3" />
+                        手动填 OCID
+                      </>
+                    ) : (
+                      <>
+                        <List className="h-3 w-3" />
+                        从列表选择
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+
+              {showInstanceDropdown ? (
+                <select
+                  value={draft.target_instance_id ?? ''}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    const picked = discoveredInstances.find((i) => i.id === id);
+                    setDraft((prev) => ({
+                      ...prev,
+                      target_instance_id: id,
+                      display_name: picked?.display_name || prev.display_name,
+                      shape: picked?.shape || prev.shape,
+                    }));
+                  }}
+                  className="input-base text-xs"
+                >
+                  <option value="" className={OPTION_CLASS}>
+                    请选择要原地升级的实例（共 {discoveredInstances.length} 台）
+                  </option>
+                  {discoveredInstances.map((inst) => (
+                    <option
+                      key={inst.id}
+                      value={inst.id}
+                      className={OPTION_CLASS}
+                    >
+                      {inst.display_name} ·{' '}
+                      {inst.ocpus && inst.memory_in_gbs
+                        ? `${inst.ocpus}C/${inst.memory_in_gbs}G`
+                        : inst.shape}{' '}
+                      · {inst.lifecycle_state}
+                    </option>
+                  ))}
+                  {draft.target_instance_id &&
+                    !discoveredInstances.some(
+                      (i) => i.id === draft.target_instance_id
+                    ) && (
+                      <option
+                        value={draft.target_instance_id}
+                        className={OPTION_CLASS}
+                      >
+                        当前已填 OCID: {draft.target_instance_id}
+                      </option>
+                    )}
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  value={draft.target_instance_id ?? ''}
+                  onChange={(e) =>
+                    setDraft({ ...draft, target_instance_id: e.target.value })
+                  }
+                  placeholder="ocid1.instance.oc1...（或点击右上角「拉取云端实例」）"
+                  className="input-base font-mono text-xs"
+                />
+              )}
+            </div>
+          </div>
+
+          {selectedInstanceObj && (
+            <div className="mt-3 flex flex-wrap items-center gap-2 rounded-2xl border border-indigo-200/80 bg-indigo-50/65 px-3.5 py-2.5 text-xs text-slate-700 dark:border-indigo-400/25 dark:bg-indigo-500/[0.1] dark:text-slate-200">
+              <span className="font-semibold">
+                {selectedInstanceObj.display_name}
+              </span>
+              <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                {selectedInstanceObj.shape}
+              </span>
+              {selectedInstanceObj.ocpus && selectedInstanceObj.memory_in_gbs && (
+                <span className="rounded-full border border-indigo-300/75 bg-white/80 px-2 py-0.5 font-mono text-[11px] font-medium text-indigo-700 dark:border-indigo-400/30 dark:bg-white/10 dark:text-indigo-200">
+                  当前 {selectedInstanceObj.ocpus}C /{' '}
+                  {selectedInstanceObj.memory_in_gbs}G → 目标 {draft.ocpus}C /{' '}
+                  {draft.memory_in_gbs}G
+                </span>
+              )}
+              <span className="rounded-full border border-emerald-300/75 bg-emerald-500/10 px-2 py-0.5 font-mono text-[11px] text-emerald-700 dark:border-emerald-400/25 dark:text-emerald-300">
+                {selectedInstanceObj.lifecycle_state}
+              </span>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Section 3, 4 & 4.5 (Launch Mode only) */}
+      {!isUpgradeMode && (
+      <>
       <section className="glass-card p-5">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -1879,6 +2203,9 @@ export function PresetsPage({
           </div>
         )}
       </section>
+
+      </>
+      )}
 
       {/* Section 5: Retry Strategy Presets + Detailed Numeric Inputs */}
       <section className="glass-card p-5">

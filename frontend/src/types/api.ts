@@ -18,10 +18,14 @@ export interface RetryConfig {
   max_network_error_streak: number;
 }
 
+export type PresetMode = 'launch' | 'upgrade';
+
 export interface Preset {
   id: string;
   name: string;
   description: string;
+  mode?: PresetMode;
+  target_instance_id?: string;
   display_name: string;
   region: string;
   availability_domains: string[];
@@ -186,6 +190,8 @@ export interface InstanceSummary {
   display_name: string;
   lifecycle_state: string;
   shape: string;
+  ocpus?: number;
+  memory_in_gbs?: number;
   availability_domain: string;
   public_ip: string;
   private_ip: string;

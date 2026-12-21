@@ -140,11 +140,14 @@ export function DashboardPage({
       config?.oci?.has_private_key
   );
 
+  const isUpgradePreset = activePreset?.mode === 'upgrade';
+  const hasTargetInstance = Boolean(activePreset?.target_instance_id);
   const hasSubnet = Boolean(activePreset?.subnet_id);
   const hasImage = Boolean(activePreset?.image_id);
   const hasAds = availabilityDomains.length > 0;
   const presetIncomplete =
-    !activePreset || !hasSubnet || !hasImage || !hasAds;
+    !activePreset ||
+    (isUpgradePreset ? !hasTargetInstance : !hasSubnet || !hasImage || !hasAds);
 
   // Global OCI API Rate Guard computed state
   const global429UntilMs = rateStatus?.global_429_until
@@ -633,59 +636,93 @@ export function DashboardPage({
 
                         <div>
                           <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                            算力 / 内存 / 系统盘
+                            {isUpgradePreset
+                              ? '目标算力 / 内存'
+                              : '算力 / 内存 / 系统盘'}
                           </div>
                           <div className="mt-0.5 font-mono text-xs font-semibold text-indigo-700 dark:text-indigo-300">
-                            {activePreset.ocpus} OCPU ·{' '}
-                            {activePreset.memory_in_gbs} GB ·{' '}
-                            {activePreset.boot_volume_size_in_gbs} GB
+                            {isUpgradePreset
+                              ? `${activePreset.ocpus} OCPU · ${activePreset.memory_in_gbs} GB`
+                              : `${activePreset.ocpus} OCPU · ${activePreset.memory_in_gbs} GB · ${activePreset.boot_volume_size_in_gbs} GB`}
                           </div>
                         </div>
 
                         <div className="sm:col-span-2">
                           <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                            目标可用域 (Availability Domains)
+                            {isUpgradePreset
+                              ? '目标实例 OCID'
+                              : '目标可用域 (Availability Domains)'}
                           </div>
                           <div
                             className="mt-0.5 truncate font-mono text-xs text-slate-700 dark:text-slate-200"
-                            title={availabilityDomains.join(', ')}
+                            title={
+                              isUpgradePreset
+                                ? activePreset.target_instance_id || ''
+                                : availabilityDomains.join(', ')
+                            }
                           >
-                            {availabilityDomains.join(', ') || '未配置 AD'}
+                            {isUpgradePreset
+                              ? activePreset.target_instance_id || '未选择目标实例'
+                              : availabilityDomains.join(', ') || '未配置 AD'}
                           </div>
                         </div>
                       </div>
 
                       {/* Readiness Badges */}
                       <div className="flex flex-wrap items-center gap-2 border-t border-slate-200/75 pt-3 dark:border-white/[0.08]">
-                        <span
-                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
-                            hasSubnet
-                              ? 'border-emerald-300/75 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-500/15 dark:text-emerald-300'
-                              : 'border-amber-300/80 bg-amber-500/10 text-amber-700 dark:border-amber-400/25 dark:bg-amber-500/15 dark:text-amber-300'
-                          }`}
-                        >
-                          {hasSubnet ? (
-                            <CheckCircle2 className="h-3 w-3" />
-                          ) : (
-                            <AlertTriangle className="h-3 w-3" />
-                          )}
-                          {hasSubnet ? '子网已配置' : '未配置子网'}
-                        </span>
+                        {isUpgradePreset ? (
+                          <>
+                            <span className="inline-flex items-center gap-1 rounded-full border border-sky-300/75 bg-sky-500/[0.12] px-2.5 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-400/30 dark:bg-sky-500/15 dark:text-sky-300">
+                              原地升配
+                            </span>
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+                                hasTargetInstance
+                                  ? 'border-emerald-300/75 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-500/15 dark:text-emerald-300'
+                                  : 'border-amber-300/80 bg-amber-500/10 text-amber-700 dark:border-amber-400/25 dark:bg-amber-500/15 dark:text-amber-300'
+                              }`}
+                            >
+                              {hasTargetInstance ? (
+                                <CheckCircle2 className="h-3 w-3" />
+                              ) : (
+                                <AlertTriangle className="h-3 w-3" />
+                              )}
+                              {hasTargetInstance ? '目标实例已选' : '未选目标实例'}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+                                hasSubnet
+                                  ? 'border-emerald-300/75 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-500/15 dark:text-emerald-300'
+                                  : 'border-amber-300/80 bg-amber-500/10 text-amber-700 dark:border-amber-400/25 dark:bg-amber-500/15 dark:text-amber-300'
+                              }`}
+                            >
+                              {hasSubnet ? (
+                                <CheckCircle2 className="h-3 w-3" />
+                              ) : (
+                                <AlertTriangle className="h-3 w-3" />
+                              )}
+                              {hasSubnet ? '子网已配置' : '未配置子网'}
+                            </span>
 
-                        <span
-                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
-                            hasImage
-                              ? 'border-emerald-300/75 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-500/15 dark:text-emerald-300'
-                              : 'border-amber-300/80 bg-amber-500/10 text-amber-700 dark:border-amber-400/25 dark:bg-amber-500/15 dark:text-amber-300'
-                          }`}
-                        >
-                          {hasImage ? (
-                            <CheckCircle2 className="h-3 w-3" />
-                          ) : (
-                            <AlertTriangle className="h-3 w-3" />
-                          )}
-                          {hasImage ? '镜像已配置' : '未配置镜像'}
-                        </span>
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+                                hasImage
+                                  ? 'border-emerald-300/75 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-500/15 dark:text-emerald-300'
+                                  : 'border-amber-300/80 bg-amber-500/10 text-amber-700 dark:border-amber-400/25 dark:bg-amber-500/15 dark:text-amber-300'
+                              }`}
+                            >
+                              {hasImage ? (
+                                <CheckCircle2 className="h-3 w-3" />
+                              ) : (
+                                <AlertTriangle className="h-3 w-3" />
+                              )}
+                              {hasImage ? '镜像已配置' : '未配置镜像'}
+                            </span>
+                          </>
+                        )}
 
                         <span
                           className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${

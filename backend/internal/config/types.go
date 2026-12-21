@@ -7,6 +7,11 @@ const (
 	SecretKeepSentinel = "__KEEP__"
 	// SecretClearSentinel is sent when the user explicitly clears a stored secret.
 	SecretClearSentinel = "__CLEAR__"
+
+	// PresetModeLaunch creates a new OCI compute instance.
+	PresetModeLaunch = "launch"
+	// PresetModeUpgrade resizes an existing OCI compute instance in place via UpdateInstance.
+	PresetModeUpgrade = "upgrade"
 )
 
 // AppConfig represents the full persisted configuration stored on disk.
@@ -76,11 +81,13 @@ func (c OCIConfig) EffectiveCompartment() string {
 	return c.TenancyOCID
 }
 
-// Preset is a named, reusable instance sniping profile.
+// Preset is a named, reusable instance sniping or in-place upgrade profile.
 type Preset struct {
 	ID                             string      `json:"id"`
 	Name                           string      `json:"name"`
 	Description                    string      `json:"description"`
+	Mode                           string      `json:"mode,omitempty"`               // "launch" (default) | "upgrade"
+	TargetInstanceID               string      `json:"target_instance_id,omitempty"` // Used when Mode == "upgrade"
 	DisplayName                    string      `json:"display_name"`
 	Region                         string      `json:"region"`
 	AvailabilityDomains            []string    `json:"availability_domains"`
@@ -103,6 +110,19 @@ type Preset struct {
 	SSHPublicKey                   string      `json:"ssh_public_key"`
 	CloudInitScript                string      `json:"cloud_init_script"`
 	Retry                          RetryConfig `json:"retry"`
+}
+
+// EffectiveMode returns PresetModeUpgrade for upgrade presets, otherwise PresetModeLaunch.
+func (p Preset) EffectiveMode() string {
+	if p.Mode == PresetModeUpgrade {
+		return PresetModeUpgrade
+	}
+	return PresetModeLaunch
+}
+
+// IsUpgradeMode reports whether this preset resizes an existing instance in place.
+func (p Preset) IsUpgradeMode() bool {
+	return p.EffectiveMode() == PresetModeUpgrade
 }
 
 // EffectiveRegion returns Preset.Region if set, otherwise falls back to OCIConfig.Region.
