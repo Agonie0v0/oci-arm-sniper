@@ -74,6 +74,18 @@ const INITIAL_SNIPER_STATUS: SniperStatus = {
 
 const MAX_LOG_ENTRIES = 1000;
 
+function normalizeConfig(cfg: SanitizedConfig): SanitizedConfig {
+  return {
+    ...cfg,
+    presets: (cfg.presets ?? []).map((p) => ({
+      ...p,
+      availability_domains: Array.isArray(p.availability_domains)
+        ? p.availability_domains
+        : [],
+    })),
+  };
+}
+
 export default function App() {
   const [authLoading, setAuthLoading] = useState(true);
   const [authStatus, setAuthStatus] = useState<AuthStatus>({
@@ -132,7 +144,7 @@ export default function App() {
   const refreshConfig = useCallback(async () => {
     try {
       const cfg = await api.getConfig();
-      setConfig(cfg);
+      setConfig(normalizeConfig(cfg));
     } catch (err) {
       pushToast(
         'error',
@@ -161,7 +173,7 @@ export default function App() {
           api.getRecentLogs(200),
         ]);
         if (cancelled) return;
-        setConfig(cfg);
+        setConfig(normalizeConfig(cfg));
         setStatus(st);
         setLogs(recent.entries ?? []);
       } catch (err) {

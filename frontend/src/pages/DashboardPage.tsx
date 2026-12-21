@@ -593,9 +593,12 @@ export function DashboardPage({
             </div>
             <div>
               <div className="text-slate-500">可用域 (AD)</div>
-              <div className="mt-0.5 truncate font-mono text-slate-200" title={activePreset.availability_domains.join(', ')}>
-                {activePreset.availability_domains.length > 0
-                  ? `${activePreset.availability_domains.length} 个轮询`
+              <div
+                className="mt-0.5 truncate font-mono text-slate-200"
+                title={(activePreset.availability_domains ?? []).join(', ')}
+              >
+                {(activePreset.availability_domains ?? []).length > 0
+                  ? `${(activePreset.availability_domains ?? []).length} 个轮询`
                   : '未选择'}
               </div>
             </div>

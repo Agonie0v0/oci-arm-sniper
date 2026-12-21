@@ -163,7 +163,10 @@ export function AccountPage({
     setTesting(true);
     try {
       const res = await api.testOci();
-      setTestResult(res);
+      setTestResult({
+        ...res,
+        instances: res.instances ?? [],
+      });
       onToast(
         'success',
         `连接成功：${res.tenancy_name}`,

@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"os"
 	"path/filepath"
@@ -77,6 +78,18 @@ func TestStoreDefaultsAndReload(t *testing.T) {
 	}
 	if reloaded.Get().Auth.SessionSecret != cfg.Auth.SessionSecret {
 		t.Fatal("reloaded SessionSecret does not match original")
+	}
+
+	// Verify JSON serialization never emits null for preset availability_domains.
+	sanitizedJSON, err := json.Marshal(reloaded.Sanitized())
+	if err != nil {
+		t.Fatalf("json.Marshal(Sanitized) failed: %v", err)
+	}
+	if strings.Contains(string(sanitizedJSON), `"availability_domains":null`) {
+		t.Fatalf("expected non-null availability_domains array, got: %s", string(sanitizedJSON))
+	}
+	if !strings.Contains(string(sanitizedJSON), `"availability_domains":[]`) {
+		t.Fatalf("expected empty availability_domains array, got: %s", string(sanitizedJSON))
 	}
 }
 

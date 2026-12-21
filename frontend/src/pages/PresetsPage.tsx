@@ -199,22 +199,35 @@ export function PresetsPage({
         region: draft.region.trim() || undefined,
         shape: draft.shape.trim() || undefined,
       });
-      setDiscovered(res);
+      const ads = res.availability_domains ?? [];
+      const subnets = res.subnets ?? [];
+      const images = res.images ?? [];
+      setDiscovered({
+        ...res,
+        availability_domains: ads,
+        fault_domains: res.fault_domains ?? [],
+        subnets,
+        images,
+        instances: res.instances ?? [],
+      });
       setManualSubnetMode(false);
       setManualImageMode(false);
 
       // Auto-populate empty fields gracefully
       setDraft((prev) => {
-        const next = { ...prev };
-        if (next.availability_domains.length === 0 && res.availability_domains.length > 0) {
-          next.availability_domains = [...res.availability_domains];
+        const next = {
+          ...prev,
+          availability_domains: [...(prev.availability_domains ?? [])],
+        };
+        if (next.availability_domains.length === 0 && ads.length > 0) {
+          next.availability_domains = [...ads];
         }
-        if (!next.subnet_id && res.subnets.length > 0) {
-          const pub = res.subnets.find((s) => !s.prohibit_public_ip);
-          next.subnet_id = (pub ?? res.subnets[0]).id;
+        if (!next.subnet_id && subnets.length > 0) {
+          const pub = subnets.find((s) => !s.prohibit_public_ip);
+          next.subnet_id = (pub ?? subnets[0]).id;
         }
-        if (!next.image_id && res.images.length > 0) {
-          const sorted = [...res.images].sort((a, b) =>
+        if (!next.image_id && images.length > 0) {
+          const sorted = [...images].sort((a, b) =>
             (b.time_created || '').localeCompare(a.time_created || '')
           );
           const ubuntu = sorted.find((img) =>
@@ -228,7 +241,7 @@ export function PresetsPage({
       onToast(
         'success',
         `云端资源探测完成 (${res.region})`,
-        `发现 ${res.availability_domains.length} 个 AD、${res.subnets.length} 个 Subnet、${res.images.length} 个镜像`
+        `发现 ${ads.length} 个 AD、${subnets.length} 个 Subnet、${images.length} 个镜像`
       );
     } catch (err) {
       onToast('error', '云端资源探测失败', err instanceof Error ? err.message : undefined);

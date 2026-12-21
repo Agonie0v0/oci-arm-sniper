@@ -142,6 +142,7 @@ func starterPresets() []Preset {
 			Description:         "Always Free 经典均衡配置，适合东京区抢机",
 			DisplayName:         "ARM",
 			Region:              defaultRegion,
+			AvailabilityDomains: []string{},
 			Shape:               "VM.Standard.A1.Flex",
 			OCPUs:               2,
 			MemoryInGBs:         12,
@@ -155,6 +156,7 @@ func starterPresets() []Preset {
 			Description:         "Always Free 最大免费 ARM 规格",
 			DisplayName:         "ARM",
 			Region:              defaultRegion,
+			AvailabilityDomains: []string{},
 			Shape:               "VM.Standard.A1.Flex",
 			OCPUs:               4,
 			MemoryInGBs:         24,
@@ -168,6 +170,7 @@ func starterPresets() []Preset {
 			Description:         "更小规格，空闲碎片命中率略高",
 			DisplayName:         "ARM",
 			Region:              defaultRegion,
+			AvailabilityDomains: []string{},
 			Shape:               "VM.Standard.A1.Flex",
 			OCPUs:               1,
 			MemoryInGBs:         6,
@@ -206,10 +209,13 @@ func normalizeLoadedConfig(cfg *AppConfig, dataDir string) (bool, error) {
 		dirty = true
 	} else {
 		found := false
-		for _, p := range cfg.Presets {
-			if p.ID == cfg.ActivePresetID {
+		for i := range cfg.Presets {
+			if cfg.Presets[i].AvailabilityDomains == nil {
+				cfg.Presets[i].AvailabilityDomains = []string{}
+				dirty = true
+			}
+			if cfg.Presets[i].ID == cfg.ActivePresetID {
 				found = true
-				break
 			}
 		}
 		if !found {
@@ -760,8 +766,8 @@ func cloneAppConfig(in AppConfig) AppConfig {
 }
 
 func clonePresets(in []Preset) []Preset {
-	if in == nil {
-		return nil
+	if len(in) == 0 {
+		return []Preset{}
 	}
 	out := make([]Preset, len(in))
 	for i, p := range in {
@@ -772,10 +778,8 @@ func clonePresets(in []Preset) []Preset {
 
 func clonePreset(in Preset) Preset {
 	out := in
-	if in.AvailabilityDomains != nil {
-		out.AvailabilityDomains = make([]string, len(in.AvailabilityDomains))
-		copy(out.AvailabilityDomains, in.AvailabilityDomains)
-	}
+	out.AvailabilityDomains = make([]string, len(in.AvailabilityDomains))
+	copy(out.AvailabilityDomains, in.AvailabilityDomains)
 	return out
 }
 
