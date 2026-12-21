@@ -1004,3 +1004,260 @@ func TestLogHub_RingBufferSSEBroadcastAndFileRotation(t *testing.T) {
 	// Ensure no panic logging after close.
 	hub.Warn("after close %s", fmt.Sprintf("ok"))
 }
+
+func TestEngine_AliveCheckThrottledAcrossCapacityRetries(t *testing.T) {
+	// Part 1: Default aliveCheckEveryN (10) -> 5 consecutive capacity retries + 1 success only checks FindAliveInstance ONCE.
+	preset := defaultTestPreset()
+	preset.Retry.MinIntervalSec = 30
+	preset.Retry.MaxIntervalSec = 30
+	cfg := newFakeConfigProvider(preset)
+	hub := newSilentLogHub(t)
+	clock := newFakeClock(time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC))
+
+	var findAliveCalls atomic.Int32
+	var launchCalls atomic.Int32
+	client := &fakeCloudClient{
+		findAliveFn: func(_ context.Context, _, _ string) (*config.SniperResult, error) {
+			findAliveCalls.Add(1)
+			return nil, nil
+		},
+		launchFn: func(_ context.Context, _ config.Preset, ad string) (*config.SniperResult, error) {
+			n := launchCalls.Add(1)
+			if n <= 5 {
+				return nil, &AttemptError{
+					Kind:       ErrKindCapacity,
+					StatusCode: 500,
+					Code:       "InternalError",
+					Message:    "Out of host capacity.",
+				}
+			}
+			return &config.SniperResult{
+				InstanceID:         "ocid1.instance.oc1..throttled-ok",
+				DisplayName:        preset.DisplayName,
+				LifecycleState:     "PROVISIONING",
+				AvailabilityDomain: ad,
+			}, nil
+		},
+	}
+
+	eng := NewEngine(cfg, hub, nil, func(_ config.OCIConfig, _ string) (CloudClient, error) {
+		return client, nil
+	})
+	eng.nowFunc = clock.Now
+	eng.sleepFunc = clock.Sleep
+
+	if _, err := eng.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	st := waitUntilStopped(t, eng)
+	if st.State != config.StateSucceeded {
+		t.Fatalf("expected StateSucceeded, got %s", st.State)
+	}
+	if st.Attempts != 6 || st.CapacityErrors != 5 {
+		t.Fatalf("expected 6 attempts / 5 capacity errors, got %d / %d", st.Attempts, st.CapacityErrors)
+	}
+	if got := findAliveCalls.Load(); got != 1 {
+		t.Fatalf("expected FindAliveInstance called ONCE across 5 capacity retries + 1 success, got %d", got)
+	}
+
+	// Part 2: After aliveCheckEveryN attempts, FindAliveInstance is called again.
+	clock2 := newFakeClock(time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC))
+	var findAliveCalls2 atomic.Int32
+	var launchCalls2 atomic.Int32
+	client2 := &fakeCloudClient{
+		findAliveFn: func(_ context.Context, _, _ string) (*config.SniperResult, error) {
+			findAliveCalls2.Add(1)
+			return nil, nil
+		},
+		launchFn: func(_ context.Context, _ config.Preset, ad string) (*config.SniperResult, error) {
+			n := launchCalls2.Add(1)
+			if n <= 5 {
+				return nil, &AttemptError{
+					Kind:       ErrKindCapacity,
+					StatusCode: 500,
+					Code:       "InternalError",
+					Message:    "Out of host capacity.",
+				}
+			}
+			return &config.SniperResult{
+				InstanceID:         "ocid1.instance.oc1..rechecked-ok",
+				DisplayName:        preset.DisplayName,
+				LifecycleState:     "PROVISIONING",
+				AvailabilityDomain: ad,
+			}, nil
+		},
+	}
+
+	eng2 := NewEngine(cfg, hub, nil, func(_ config.OCIConfig, _ string) (CloudClient, error) {
+		return client2, nil
+	})
+	eng2.aliveCheckEveryN = 5
+	eng2.nowFunc = clock2.Now
+	eng2.sleepFunc = clock2.Sleep
+
+	if _, err := eng2.Start(); err != nil {
+		t.Fatalf("Start (eng2) failed: %v", err)
+	}
+	st2 := waitUntilStopped(t, eng2)
+	if st2.State != config.StateSucceeded {
+		t.Fatalf("expected StateSucceeded, got %s", st2.State)
+	}
+	if got := findAliveCalls2.Load(); got != 2 {
+		t.Fatalf("expected FindAliveInstance called twice after aliveCheckEveryN=5 attempts, got %d", got)
+	}
+}
+
+func TestEngine_BudgetExhaustedWaitsGracefully(t *testing.T) {
+	preset := defaultTestPreset()
+	preset.Retry.Max429Streak = 2
+	preset.Retry.MaxNetworkErrorStreak = 2
+	cfg := newFakeConfigProvider(preset)
+	hub := newSilentLogHub(t)
+	notifier := &fakeNotifier{}
+	clock := newFakeClock(time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC))
+
+	var attempt atomic.Int32
+	client := &fakeCloudClient{
+		launchFn: func(_ context.Context, _ config.Preset, ad string) (*config.SniperResult, error) {
+			switch attempt.Add(1) {
+			case 1:
+				return nil, &AttemptError{
+					Kind:       ErrKindBudget,
+					Message:    "hourly OCI API budget reached",
+					RetryAfter: 7 * time.Minute,
+				}
+			case 2:
+				// RetryAfter <= 0 should fall back to default 5 minutes.
+				return nil, &AttemptError{
+					Kind:    ErrKindBudget,
+					Message: "hourly OCI API budget reached",
+				}
+			default:
+				return &config.SniperResult{
+					InstanceID:         "ocid1.instance.oc1..budget-ok",
+					DisplayName:        preset.DisplayName,
+					LifecycleState:     "PROVISIONING",
+					AvailabilityDomain: ad,
+				}, nil
+			}
+		},
+	}
+
+	eng := NewEngine(cfg, hub, notifier, func(_ config.OCIConfig, _ string) (CloudClient, error) {
+		return client, nil
+	})
+	eng.nowFunc = clock.Now
+	eng.sleepFunc = clock.Sleep
+
+	if _, err := eng.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	st := waitUntilStopped(t, eng)
+	if st.State != config.StateSucceeded {
+		t.Fatalf("expected StateSucceeded after budget pause, got %s (lastError=%q)", st.State, st.LastError)
+	}
+	if st.Attempts != 3 || st.RateLimitHits != 0 || st.NetworkErrors != 0 || st.CapacityErrors != 0 {
+		t.Fatalf("unexpected status counters: attempts=%d 429=%d net=%d cap=%d",
+			st.Attempts, st.RateLimitHits, st.NetworkErrors, st.CapacityErrors)
+	}
+
+	wantSleeps := []time.Duration{7 * time.Minute, 5 * time.Minute}
+	gotSleeps := clock.Sleeps()
+	if len(gotSleeps) != len(wantSleeps) || gotSleeps[0] != wantSleeps[0] || gotSleeps[1] != wantSleeps[1] {
+		t.Fatalf("expected budget sleeps %v, got %v", wantSleeps, gotSleeps)
+	}
+
+	msgs := notifier.Messages()
+	if len(msgs) != 1 || msgs[0].Event != NotifySuccess {
+		t.Fatalf("expected only NotifySuccess (no fatal error notification), got %+v", msgs)
+	}
+
+	foundBudgetLog := false
+	for _, entry := range hub.Recent(0) {
+		if strings.Contains(entry.Message, "已达到全局每小时 OCI API 安全预算上限") {
+			foundBudgetLog = true
+			break
+		}
+	}
+	if !foundBudgetLog {
+		t.Fatal("expected Chinese budget pause log message to be recorded")
+	}
+}
+
+func TestEngine_ProbeOnceBlockedDuring429Cooldown(t *testing.T) {
+	preset := defaultTestPreset()
+	preset.Retry.Backoff429BaseSec = 600
+	preset.Retry.Max429Streak = 3
+	cfg := newFakeConfigProvider(preset)
+	hub := newSilentLogHub(t)
+
+	var launchCalls atomic.Int32
+	var sleepWoken atomic.Bool
+	enteredCooldown := make(chan time.Duration, 1)
+
+	client := &fakeCloudClient{
+		launchFn: func(_ context.Context, _ config.Preset, _ string) (*config.SniperResult, error) {
+			launchCalls.Add(1)
+			return nil, &AttemptError{
+				Kind:       ErrKindRateLimit,
+				StatusCode: 429,
+				Code:       "TooManyRequests",
+				Message:    "Too many requests",
+				RetryAfter: 1800 * time.Second,
+			}
+		},
+	}
+
+	eng := NewEngine(cfg, hub, nil, func(_ config.OCIConfig, _ string) (CloudClient, error) {
+		return client, nil
+	})
+	eng.sleepFunc = func(ctx context.Context, wake <-chan struct{}, d time.Duration) (bool, bool) {
+		select {
+		case enteredCooldown <- d:
+		default:
+		}
+		woken, canceled := defaultSleep(ctx, wake, d)
+		if woken {
+			sleepWoken.Store(true)
+		}
+		return woken, canceled
+	}
+
+	if _, err := eng.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer eng.Stop()
+
+	select {
+	case gotDur := <-enteredCooldown:
+		if gotDur != 1800*time.Second {
+			t.Fatalf("expected RetryAfter (1800s) to override shorter 600s backoff, got %v", gotDur)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("engine did not enter 429 cooldown sleep")
+	}
+
+	st, err := eng.ProbeOnce(context.Background())
+	if err == nil {
+		t.Fatal("expected ProbeOnce to return an error during StateCooling429")
+	}
+	if !strings.Contains(err.Error(), "429") {
+		t.Fatalf("expected 429 cooldown error message, got %q", err.Error())
+	}
+	if st.State != config.StateCooling429 {
+		t.Fatalf("expected status StateCooling429, got %s", st.State)
+	}
+
+	// Give the goroutine a brief moment to verify cooldown sleep was NOT interrupted.
+	time.Sleep(50 * time.Millisecond)
+	if got := launchCalls.Load(); got != 1 {
+		t.Fatalf("expected no additional launch attempts during 429 cooldown, got %d", got)
+	}
+	if sleepWoken.Load() {
+		t.Fatal("ProbeOnce must not wake the 429 cooldown sleep")
+	}
+	if eng.Status().State != config.StateCooling429 {
+		t.Fatalf("expected engine to remain in StateCooling429, got %s", eng.Status().State)
+	}
+}

@@ -122,14 +122,27 @@ func defaultConfig(dataDir string) (AppConfig, error) {
 				ToUser: defaultWeComUser,
 			},
 		},
+		RateLimit: DefaultRateLimitConfig(),
 	}, nil
+}
+
+// DefaultRateLimitConfig returns conservative global OCI API rate protection defaults.
+func DefaultRateLimitConfig() RateLimitConfig {
+	return RateLimitConfig{
+		MaxRequestsPerHour:   60,
+		MinRequestGapMs:      1500,
+		DiscoverCacheSec:     600,
+		ActionCooldownSec:    30,
+		ProbeCooldownSec:     60,
+		Global429CooldownSec: 900,
+	}
 }
 
 func starterPresets() []Preset {
 	defaultRetry := RetryConfig{
 		MaxHours:              48,
-		MinIntervalSec:        60,
-		MaxIntervalSec:        120,
+		MinIntervalSec:        180,
+		MaxIntervalSec:        360,
 		Max429Streak:          3,
 		Backoff429BaseSec:     900,
 		MaxNetworkErrorStreak: 5,
@@ -214,6 +227,13 @@ func normalizeLoadedConfig(cfg *AppConfig, dataDir string) (bool, error) {
 				cfg.Presets[i].AvailabilityDomains = []string{}
 				dirty = true
 			}
+			if cfg.Presets[i].Retry.MinIntervalSec > 0 && cfg.Presets[i].Retry.MinIntervalSec < 60 {
+				cfg.Presets[i].Retry.MinIntervalSec = 60
+				if cfg.Presets[i].Retry.MaxIntervalSec < 60 {
+					cfg.Presets[i].Retry.MaxIntervalSec = 120
+				}
+				dirty = true
+			}
 			if cfg.Presets[i].ID == cfg.ActivePresetID {
 				found = true
 			}
@@ -234,6 +254,30 @@ func normalizeLoadedConfig(cfg *AppConfig, dataDir string) (bool, error) {
 	if cfg.Notify.WeCom.ToUser == "" {
 		cfg.Notify.WeCom.ToUser = defaultWeComUser
 		dirty = true
+	}
+	defRL := DefaultRateLimitConfig()
+	if cfg.RateLimit.MinRequestGapMs <= 0 {
+		cfg.RateLimit.MinRequestGapMs = defRL.MinRequestGapMs
+		dirty = true
+	}
+	if cfg.RateLimit.DiscoverCacheSec <= 0 {
+		cfg.RateLimit.DiscoverCacheSec = defRL.DiscoverCacheSec
+		dirty = true
+	}
+	if cfg.RateLimit.ActionCooldownSec <= 0 {
+		cfg.RateLimit.ActionCooldownSec = defRL.ActionCooldownSec
+		dirty = true
+	}
+	if cfg.RateLimit.ProbeCooldownSec <= 0 {
+		cfg.RateLimit.ProbeCooldownSec = defRL.ProbeCooldownSec
+		dirty = true
+	}
+	if cfg.RateLimit.Global429CooldownSec <= 0 {
+		cfg.RateLimit.Global429CooldownSec = defRL.Global429CooldownSec
+		dirty = true
+	}
+	if cfg.RateLimit.MaxRequestsPerHour == 0 && dirty {
+		cfg.RateLimit.MaxRequestsPerHour = defRL.MaxRequestsPerHour
 	}
 	return dirty, nil
 }
@@ -323,6 +367,7 @@ func (s *Store) Sanitized() SanitizedConfig {
 				ToUser:        s.cfg.Notify.WeCom.ToUser,
 			},
 		},
+		RateLimit: s.cfg.RateLimit,
 	}
 }
 
@@ -446,8 +491,8 @@ func ValidatePreset(p Preset) error {
 	if p.BootVolumeSizeInGBs != 0 && p.BootVolumeSizeInGBs < 50 {
 		return errors.New("引导卷大小不能小于 50 GB")
 	}
-	if p.Retry.MinIntervalSec < 10 {
-		return errors.New("最小重试间隔不能小于 10 秒")
+	if p.Retry.MinIntervalSec < 60 {
+		return errors.New("为防止触发甲骨文云限流，最小重试间隔不能小于 60 秒")
 	}
 	if p.Retry.MaxIntervalSec < p.Retry.MinIntervalSec {
 		return errors.New("最大重试间隔不能小于最小重试间隔")
@@ -604,6 +649,39 @@ func (s *Store) ResolveNotify(in NotifyConfig) NotifyConfig {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.resolveNotifyLocked(in)
+}
+
+// UpdateRateLimit validates and persists global OCI API rate-limiting configuration.
+func (s *Store) UpdateRateLimit(in RateLimitConfig) error {
+	if in.MaxRequestsPerHour < 0 || in.MaxRequestsPerHour > 1000 {
+		return errors.New("每小时最大 OCI 请求数需在 0~1000 之间（0 表示不限小时总量）")
+	}
+	if in.MinRequestGapMs < 500 || in.MinRequestGapMs > 30000 {
+		return errors.New("全局最小请求间隔需在 500~30000 毫秒之间")
+	}
+	if in.DiscoverCacheSec < 30 || in.DiscoverCacheSec > 86400 {
+		return errors.New("云端资源缓存时长需在 30~86400 秒之间")
+	}
+	if in.ActionCooldownSec < 5 || in.ActionCooldownSec > 600 {
+		return errors.New("测试连接/预检冷却时间需在 5~600 秒之间")
+	}
+	if in.ProbeCooldownSec < 10 || in.ProbeCooldownSec > 3600 {
+		return errors.New("单次手动探测冷却时间需在 10~3600 秒之间")
+	}
+	if in.Global429CooldownSec < 60 || in.Global429CooldownSec > 14400 {
+		return errors.New("全局 429 熔断冷却时间需在 60~14400 秒之间")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	prev := s.cfg.RateLimit
+	s.cfg.RateLimit = in
+	if err := s.saveLocked(); err != nil {
+		s.cfg.RateLimit = prev
+		return err
+	}
+	return nil
 }
 
 // UpdateNotify resolves secrets, validates/normalizes defaults, and persists NotifyConfig.

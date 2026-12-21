@@ -3,12 +3,17 @@ package oci
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/oracle/oci-go-sdk/v65/common"
 	"github.com/oracle/oci-go-sdk/v65/core"
@@ -385,5 +390,157 @@ func TestSortSubnets_PublicFirst(t *testing.T) {
 
 	if subnets[0].ID != "pub-1" || subnets[1].ID != "pub-2" || subnets[2].ID != "priv-1" {
 		t.Fatalf("unexpected subnet sort order: %+v", subnets)
+	}
+}
+
+func TestClassifyLaunchError_RateGuardError(t *testing.T) {
+	tests := []struct {
+		name           string
+		err            error
+		wantKind       LaunchErrorKind
+		wantRetryAfter time.Duration
+	}{
+		{
+			name: "rate guard global 429",
+			err: &RateGuardError{
+				Reason:     "OCI 全局 429 冷却中，请等待 5 分钟",
+				RetryAfter: 5 * time.Minute,
+				Is429:      true,
+			},
+			wantKind:       ErrKindRateLimit,
+			wantRetryAfter: 5 * time.Minute,
+		},
+		{
+			name: "rate guard hourly budget",
+			err: &RateGuardError{
+				Reason:     "已达到每小时 OCI API 总请求上限 (60/60)，请等待 10 分钟",
+				RetryAfter: 10 * time.Minute,
+				IsBudget:   true,
+			},
+			wantKind:       ErrKindBudget,
+			wantRetryAfter: 10 * time.Minute,
+		},
+		{
+			name: "wrapped rate guard cooldown",
+			err: fmt.Errorf("preflight: %w", &RateGuardError{
+				Reason:     "操作过于频繁，请 20 秒后再试",
+				RetryAfter: 20 * time.Second,
+				IsCooldown: true,
+			}),
+			wantKind:       ErrKindFatal,
+			wantRetryAfter: 20 * time.Second,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ClassifyLaunchError(tc.err)
+			if got == nil {
+				t.Fatal("expected non-nil *LaunchError")
+			}
+			if got.Kind != tc.wantKind {
+				t.Errorf("Kind = %q, want %q", got.Kind, tc.wantKind)
+			}
+			if got.RetryAfter != tc.wantRetryAfter {
+				t.Errorf("RetryAfter = %v, want %v", got.RetryAfter, tc.wantRetryAfter)
+			}
+			if !errors.Is(got, tc.err) {
+				t.Error("expected Unwrap to preserve original error")
+			}
+		})
+	}
+}
+
+func TestBuildSDKClients_ConfiguresNoRetryPolicy(t *testing.T) {
+	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate test RSA key: %v", err)
+	}
+	keyPEM := string(pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(privKey),
+	}))
+
+	cfg := config.OCIConfig{
+		TenancyOCID: "ocid1.tenancy.oc1..test",
+		UserOCID:    "ocid1.user.oc1..test",
+		Fingerprint: "12:34:56:78:90:ab:cd:ef:12:34:56:78:90:ab:cd:ef",
+		Region:      "ap-tokyo-1",
+	}
+
+	computeClient, networkClient, identityClient, err := buildSDKClients(cfg, "ap-tokyo-1", keyPEM)
+	if err != nil {
+		t.Fatalf("buildSDKClients failed: %v", err)
+	}
+
+	checkNoRetry := func(name string, policy *common.RetryPolicy) {
+		t.Helper()
+		if policy == nil {
+			t.Fatalf("%s: expected non-nil RetryPolicy (NoRetryPolicy)", name)
+		}
+		if policy.MaximumNumberAttempts != 1 {
+			t.Errorf("%s: MaximumNumberAttempts = %d, want 1 (NoRetryPolicy)", name, policy.MaximumNumberAttempts)
+		}
+	}
+
+	checkNoRetry("computeClient", computeClient.RetryPolicy())
+	checkNoRetry("networkClient", networkClient.RetryPolicy())
+	checkNoRetry("identityClient", identityClient.RetryPolicy())
+}
+
+func TestOCIClient_DiscoverCacheAndObserve429(t *testing.T) {
+	guard := NewRateGuard(func() config.RateLimitConfig {
+		return config.RateLimitConfig{
+			MaxRequestsPerHour:   60,
+			MinRequestGapMs:      0,
+			DiscoverCacheSec:     300,
+			ActionCooldownSec:    30,
+			ProbeCooldownSec:     60,
+			Global429CooldownSec: 600,
+		}
+	})
+
+	client := &ociClient{
+		cfg: config.OCIConfig{
+			TenancyOCID: "ocid1.tenancy.oc1..test",
+			Region:      "ap-tokyo-1",
+		},
+		region: "ap-tokyo-1",
+		guard:  guard,
+	}
+
+	// Pre-populate discover cache and verify Discover / DiscoverWithOptions(..., false) returns it without OCI SDK calls.
+	cacheKey := "ap-tokyo-1|VM.Standard.A1.Flex|ocid1.tenancy.oc1..test"
+	guard.SetDiscoverCache(cacheKey, &DiscoverResult{
+		Region:              "ap-tokyo-1",
+		AvailabilityDomains: []string{"Uocm:AP-TOKYO-1-AD-1"},
+	})
+
+	res, err := client.Discover(context.Background(), "", "VM.Standard.A1.Flex", "")
+	if err != nil {
+		t.Fatalf("Discover cache hit returned error: %v", err)
+	}
+	if !res.FromCache || res.CachedUntil == nil {
+		t.Fatalf("expected FromCache=true and non-nil CachedUntil, got %+v", res)
+	}
+	if len(res.AvailabilityDomains) != 1 || res.AvailabilityDomains[0] != "Uocm:AP-TOKYO-1-AD-1" {
+		t.Errorf("unexpected cached ADs: %+v", res.AvailabilityDomains)
+	}
+
+	// Verify observeErr triggers global 429 on OCI 429 ServiceError.
+	client.observeErr(fakeServiceError{
+		statusCode: 429,
+		code:       "TooManyRequests",
+		message:    "Too many requests",
+	})
+	if guard.Status().Global429Until == nil {
+		t.Fatal("expected observeErr(429) to activate Global429Until")
+	}
+
+	// Subsequent LaunchInstance must be immediately blocked by RateGuard as ErrKindRateLimit.
+	_, launchErr := client.LaunchInstance(context.Background(), config.Preset{Region: "ap-tokyo-1"}, "AD-1")
+	classified := ClassifyLaunchError(launchErr)
+	if classified == nil || classified.Kind != ErrKindRateLimit || classified.RetryAfter <= 0 {
+		t.Fatalf("expected ErrKindRateLimit with positive RetryAfter, got %+v", classified)
 	}
 }

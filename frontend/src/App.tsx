@@ -28,6 +28,7 @@ import { api, setUnauthorizedHandler } from './api/client';
 import type {
   AuthStatus,
   LogEntry,
+  OciRateStatus,
   PreflightResult,
   Preset,
   SanitizedConfig,
@@ -261,6 +262,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<TabKey>('dashboard');
   const [config, setConfig] = useState<SanitizedConfig | null>(null);
   const [status, setStatus] = useState<SniperStatus>(INITIAL_SNIPER_STATUS);
+  const [rateStatus, setRateStatus] = useState<OciRateStatus | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [sseState, setSseState] = useState<SseState>('disconnected');
   const [preflight, setPreflight] = useState<PreflightResult | null>(null);
@@ -277,6 +279,15 @@ export default function App() {
 
   const isRunning =
     status.state === 'running' || status.state === 'cooling_429';
+
+  const isGlobal429Active = useMemo(() => {
+    if (!rateStatus?.global_429_until) return false;
+    const untilMs = Date.parse(rateStatus.global_429_until);
+    return !Number.isNaN(untilMs) && untilMs > nowMs;
+  }, [rateStatus?.global_429_until, nowMs]);
+
+  const probeBlockedBy429 =
+    isGlobal429Active || status.state === 'cooling_429';
 
   const presets = useMemo(() => config?.presets ?? [], [config]);
   const activePreset = useMemo<Preset | null>(() => {
@@ -324,18 +335,28 @@ export default function App() {
     return () => setUnauthorizedHandler(null);
   }, [checkAuthStatus]);
 
-  // 1-second ticker while running to keep elapsed & next-attempt countdown fresh
+  // 1-second ticker while running or during global 429 cooldown
   useEffect(() => {
-    if (!isRunning) return;
+    if (!isRunning && !isGlobal429Active) return;
     setNowMs(Date.now());
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [isRunning]);
+  }, [isRunning, isGlobal429Active]);
+
+  const refreshRateStatus = useCallback(async () => {
+    try {
+      const rs = await api.getRateStatus();
+      setRateStatus(rs);
+    } catch {
+      // keep previous rate status on transient errors
+    }
+  }, []);
 
   const refreshConfig = useCallback(async () => {
     try {
       const cfg = await api.getConfig();
       setConfig(normalizeConfig(cfg));
+      void refreshRateStatus();
     } catch (err) {
       pushToast(
         'error',
@@ -343,7 +364,7 @@ export default function App() {
         err instanceof Error ? err.message : undefined
       );
     }
-  }, [pushToast]);
+  }, [pushToast, refreshRateStatus]);
 
   // Load initial data + establish SSE stream when authenticated
   useEffect(() => {
@@ -358,15 +379,17 @@ export default function App() {
 
     const bootstrap = async () => {
       try {
-        const [cfg, st, recent] = await Promise.all([
+        const [cfg, st, recent, rs] = await Promise.all([
           api.getConfig(),
           api.getSniperStatus(),
           api.getRecentLogs(200),
+          api.getRateStatus().catch(() => null),
         ]);
         if (cancelled) return;
         setConfig(normalizeConfig(cfg));
         setStatus(st);
         setLogs(recent.entries ?? []);
+        if (rs) setRateStatus(rs);
       } catch (err) {
         if (!cancelled) {
           pushToast(
@@ -379,6 +402,12 @@ export default function App() {
     };
 
     void bootstrap();
+
+    const rateTimer = window.setInterval(() => {
+      if (!cancelled) {
+        void refreshRateStatus();
+      }
+    }, 15000);
 
     let reconnectTimer: number | null = null;
 
@@ -417,6 +446,7 @@ export default function App() {
             (evt as MessageEvent).data
           ) as SniperStatus;
           setStatus(nextStatus);
+          void refreshRateStatus();
         } catch {
           // ignore malformed SSE payload
         }
@@ -439,13 +469,14 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      window.clearInterval(rateTimer);
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
       }
       sseRef.current?.close();
       sseRef.current = null;
     };
-  }, [authStatus.authenticated, pushToast]);
+  }, [authStatus.authenticated, pushToast, refreshRateStatus]);
 
   const handleSelectPreset = useCallback(
     async (preset: Preset) => {
@@ -506,8 +537,9 @@ export default function App() {
       );
     } finally {
       setBusyAction(null);
+      void refreshRateStatus();
     }
-  }, [activePreset, pushToast]);
+  }, [activePreset, pushToast, refreshRateStatus]);
 
   const handleStop = useCallback(async () => {
     setBusyAction('stop');
@@ -523,8 +555,9 @@ export default function App() {
       );
     } finally {
       setBusyAction(null);
+      void refreshRateStatus();
     }
-  }, [pushToast]);
+  }, [pushToast, refreshRateStatus]);
 
   const handleProbe = useCallback(async () => {
     setBusyAction('probe');
@@ -544,8 +577,9 @@ export default function App() {
       );
     } finally {
       setBusyAction(null);
+      void refreshRateStatus();
     }
-  }, [pushToast]);
+  }, [pushToast, refreshRateStatus]);
 
   const handlePreflight = useCallback(async () => {
     setBusyAction('preflight');
@@ -575,8 +609,9 @@ export default function App() {
       );
     } finally {
       setBusyAction(null);
+      void refreshRateStatus();
     }
-  }, [pushToast]);
+  }, [pushToast, refreshRateStatus]);
 
   const handleClearLogs = useCallback(async () => {
     try {
@@ -602,6 +637,7 @@ export default function App() {
       sseRef.current = null;
       setSseState('disconnected');
       setConfig(null);
+      setRateStatus(null);
       setLogs([]);
       setPreflight(null);
       setStatus(INITIAL_SNIPER_STATUS);
@@ -958,14 +994,33 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => void handleProbe()}
-                  disabled={busyAction !== null || isRunning || !activePreset}
-                  className="btn-secondary !rounded-xl !px-3 !py-1.5 !text-xs"
-                  title="执行单次即时探测"
+                  disabled={
+                    busyAction !== null ||
+                    isRunning ||
+                    !activePreset ||
+                    probeBlockedBy429
+                  }
+                  className={`btn-secondary !rounded-xl !px-3 !py-1.5 !text-xs ${
+                    probeBlockedBy429
+                      ? '!border-rose-300/75 !bg-rose-50/70 !text-rose-600/80 dark:!border-rose-400/30 dark:!bg-rose-500/10 dark:!text-rose-300/80'
+                      : ''
+                  }`}
+                  title={
+                    probeBlockedBy429
+                      ? 'OCI 全局 429 冷却期中，禁止手动硬冲'
+                      : '执行单次即时探测'
+                  }
                 >
                   {busyAction === 'probe' ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
-                    <Radar className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
+                    <Radar
+                      className={`h-3.5 w-3.5 ${
+                        probeBlockedBy429
+                          ? 'text-rose-500 dark:text-rose-400'
+                          : 'text-indigo-500 dark:text-indigo-400'
+                      }`}
+                    />
                   )}
                   立即探测
                 </button>
@@ -1262,6 +1317,7 @@ export default function App() {
               <DashboardPage
                 config={config}
                 status={status}
+                rateStatus={rateStatus}
                 logs={logs}
                 sseState={sseState}
                 preflight={preflight}

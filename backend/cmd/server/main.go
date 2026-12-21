@@ -62,11 +62,17 @@ func main() {
 	defer func() { _ = logHub.Close() }()
 
 	notifier := notify.NewManager()
+	rateGuard := oci.NewRateGuard(func() config.RateLimitConfig {
+		return store.Get().RateLimit
+	})
+	ociFactory := func(cfg config.OCIConfig, regionOverride string) (oci.Client, error) {
+		return oci.NewClientWithGuard(cfg, regionOverride, rateGuard)
+	}
 	engine := sniper.NewEngine(
 		store,
 		logHub,
 		api.NewSniperNotifierAdapter(notifier, logHub),
-		api.NewSniperCloudFactory(oci.NewClient),
+		api.NewSniperCloudFactory(ociFactory),
 	)
 
 	listenAddr := envListenAddr
@@ -93,7 +99,8 @@ func main() {
 		Engine:     engine,
 		Logs:       logHub,
 		Notifier:   notifier,
-		OCIFactory: oci.NewClient,
+		RateGuard:  rateGuard,
+		OCIFactory: ociFactory,
 		StaticDir:  staticDir,
 	})
 

@@ -12,6 +12,7 @@ import {
   Timer,
   Save,
   RotateCcw,
+  RefreshCw,
   Loader2,
   Edit3,
   List,
@@ -69,12 +70,12 @@ function clonePreset(p: Preset): Preset {
     ...p,
     availability_domains: [...(p.availability_domains ?? [])],
     retry: {
-      max_hours: p.retry?.max_hours ?? 72,
-      min_interval_sec: p.retry?.min_interval_sec ?? 60,
-      max_interval_sec: p.retry?.max_interval_sec ?? 120,
-      max_429_streak: p.retry?.max_429_streak ?? 6,
-      backoff_429_base_sec: p.retry?.backoff_429_base_sec ?? 300,
-      max_network_error_streak: p.retry?.max_network_error_streak ?? 10,
+      max_hours: p.retry?.max_hours ?? 48,
+      min_interval_sec: p.retry?.min_interval_sec ?? 180,
+      max_interval_sec: p.retry?.max_interval_sec ?? 360,
+      max_429_streak: p.retry?.max_429_streak ?? 3,
+      backoff_429_base_sec: p.retry?.backoff_429_base_sec ?? 900,
+      max_network_error_streak: p.retry?.max_network_error_streak ?? 5,
     },
   };
 }
@@ -121,6 +122,7 @@ export function PresetsPage({
 
   // Cloud resource discovery state
   const [discovering, setDiscovering] = useState(false);
+  const [discoveringForce, setDiscoveringForce] = useState(false);
   const [discovered, setDiscovered] = useState<OciDiscoverResult | null>(null);
   const [customRegionMode, setCustomRegionMode] = useState(false);
   const [manualSubnetMode, setManualSubnetMode] = useState(false);
@@ -305,12 +307,14 @@ export function PresetsPage({
     }
   };
 
-  const handleDiscover = async () => {
+  const handleDiscover = async (forceRefresh = false) => {
     setDiscovering(true);
+    setDiscoveringForce(forceRefresh);
     try {
       const res = await api.discoverOci({
         region: draft.region.trim() || undefined,
         shape: draft.shape.trim() || undefined,
+        force_refresh: forceRefresh,
       });
       const ads = res.availability_domains ?? [];
       const fds = res.fault_domains ?? [];
@@ -354,7 +358,9 @@ export function PresetsPage({
 
       onToast(
         'success',
-        `云端资源拉取完成 (${res.region})`,
+        res.from_cache
+          ? `已从本地缓存加载云端资源 (${res.region})`
+          : `云端资源拉取完成 (${res.region})`,
         `发现 ${ads.length} 个 AD、${subnets.length} 个 Subnet、${images.length} 个镜像`
       );
     } catch (err) {
@@ -365,6 +371,7 @@ export function PresetsPage({
       );
     } finally {
       setDiscovering(false);
+      setDiscoveringForce(false);
     }
   };
 
@@ -399,6 +406,10 @@ export function PresetsPage({
       onToast('warning', '请指定目标区域 (Region)');
       return;
     }
+    if (Number(draft.retry.min_interval_sec) < 60) {
+      onToast('warning', '最小探测间隔不能低于 60 秒', '安全下限 60 秒，防止触发 OCI 限流');
+      return;
+    }
 
     setSaving(true);
     try {
@@ -417,13 +428,13 @@ export function PresetsPage({
         image_id: draft.image_id.trim(),
         ssh_public_key: draft.ssh_public_key.trim(),
         retry: {
-          max_hours: Number(draft.retry.max_hours) || 72,
-          min_interval_sec: Number(draft.retry.min_interval_sec) || 60,
-          max_interval_sec: Number(draft.retry.max_interval_sec) || 120,
-          max_429_streak: Number(draft.retry.max_429_streak) || 6,
-          backoff_429_base_sec: Number(draft.retry.backoff_429_base_sec) || 300,
+          max_hours: Number(draft.retry.max_hours) || 48,
+          min_interval_sec: Math.max(60, Number(draft.retry.min_interval_sec) || 180),
+          max_interval_sec: Math.max(60, Number(draft.retry.max_interval_sec) || 360),
+          max_429_streak: Number(draft.retry.max_429_streak) || 3,
+          backoff_429_base_sec: Number(draft.retry.backoff_429_base_sec) || 900,
           max_network_error_streak:
-            Number(draft.retry.max_network_error_streak) || 10,
+            Number(draft.retry.max_network_error_streak) || 5,
         },
       };
 
@@ -984,11 +995,11 @@ export function PresetsPage({
 
           <button
             type="button"
-            onClick={handleDiscover}
+            onClick={() => void handleDiscover(false)}
             disabled={discovering}
             className="btn-emerald"
           >
-            {discovering ? (
+            {discovering && !discoveringForce ? (
               <Loader2 className="h-4 w-4 animate-spin" />
             ) : (
               <Radar className="h-4 w-4" />
@@ -998,17 +1009,46 @@ export function PresetsPage({
         </div>
 
         {discovered && (
-          <div className="mb-4 flex flex-wrap items-center gap-2 rounded-2xl border border-emerald-500/25 bg-emerald-500/[0.08] px-3.5 py-2 text-xs text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-500/[0.12] dark:text-emerald-300">
-            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-            <span className="font-medium">
-              已同步区域 <span className="font-mono">{discovered.region}</span>
-            </span>
-            <span className="text-emerald-600/70 dark:text-emerald-400/60">·</span>
-            <span>{discoveredAds.length} 个可用域</span>
-            <span className="text-emerald-600/70 dark:text-emerald-400/60">·</span>
-            <span>{discoveredSubnets.length} 个子网</span>
-            <span className="text-emerald-600/70 dark:text-emerald-400/60">·</span>
-            <span>{discoveredImages.length} 个镜像</span>
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-emerald-500/25 bg-emerald-500/[0.08] px-3.5 py-2 text-xs text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-500/[0.12] dark:text-emerald-300">
+            <div className="flex flex-wrap items-center gap-2">
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+              <span className="font-medium">
+                已同步区域 <span className="font-mono">{discovered.region}</span>
+              </span>
+              <span className="text-emerald-600/70 dark:text-emerald-400/60">·</span>
+              <span>{discoveredAds.length} 个可用域</span>
+              <span className="text-emerald-600/70 dark:text-emerald-400/60">·</span>
+              <span>{discoveredSubnets.length} 个子网</span>
+              <span className="text-emerald-600/70 dark:text-emerald-400/60">·</span>
+              <span>{discoveredImages.length} 个镜像</span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {discovered.from_cache ? (
+                <span className="inline-flex items-center gap-1 rounded-full border border-indigo-400/35 bg-indigo-500/[0.12] px-2.5 py-0.5 text-[11px] font-medium text-indigo-700 dark:border-indigo-400/35 dark:bg-indigo-500/20 dark:text-indigo-200">
+                  命中本地缓存 · 0 次 OCI 请求
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/[0.12] px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:border-emerald-400/35 dark:bg-emerald-500/20 dark:text-emerald-200">
+                  已从 OCI 实时拉取
+                </span>
+              )}
+
+              <button
+                type="button"
+                onClick={() => void handleDiscover(true)}
+                disabled={discovering}
+                className="btn-secondary !rounded-xl !px-2.5 !py-1 !text-[11px]"
+                title="绕过后端缓存直接向 OCI 实时请求"
+              >
+                {discovering && discoveringForce ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3 w-3" />
+                )}
+                强制刷新
+              </button>
+            </div>
           </div>
         )}
 
@@ -1602,7 +1642,7 @@ export function PresetsPage({
             <label className="label-base">最小探测间隔（秒）</label>
             <input
               type="number"
-              min={5}
+              min={60}
               max={3600}
               value={draft.retry.min_interval_sec}
               onChange={(e) =>
@@ -1616,13 +1656,16 @@ export function PresetsPage({
               }
               className="input-base font-mono text-xs"
             />
+            <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+              安全下限 60 秒，防止触发 OCI 限流
+            </p>
           </div>
 
           <div>
             <label className="label-base">最大探测间隔（秒）</label>
             <input
               type="number"
-              min={5}
+              min={60}
               max={7200}
               value={draft.retry.max_interval_sec}
               onChange={(e) =>

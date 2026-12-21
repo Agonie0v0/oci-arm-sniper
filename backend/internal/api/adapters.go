@@ -86,6 +86,7 @@ func toAttemptError(err error) error {
 		Code:         le.Code,
 		Message:      le.Message,
 		OpcRequestID: le.OpcRequestID,
+		RetryAfter:   le.RetryAfter,
 		Err:          le.Err,
 	}
 }

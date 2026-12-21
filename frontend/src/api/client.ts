@@ -6,10 +6,12 @@ import type {
   NotifyUpdatePayload,
   OciDiscoverResult,
   OciParseResult,
+  OciRateStatus,
   OciTestResult,
   OciUpdatePayload,
   PreflightResult,
   Preset,
+  RateLimitConfig,
   SanitizedConfig,
   SniperStatus,
   SshKeyPair,
@@ -142,12 +144,20 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  // OCI Discovery
+  updateRateLimit: (payload: RateLimitConfig) =>
+    request<RateLimitConfig>('/api/config/rate-limit', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  // OCI Discovery & Rate Governance
+  getRateStatus: () => request<OciRateStatus>('/api/oci/rate-status'),
   testOci: () => request<OciTestResult>('/api/oci/test', { method: 'POST' }),
   discoverOci: (params: {
     region?: string;
     shape?: string;
     compartment_id?: string;
+    force_refresh?: boolean;
   }) =>
     request<OciDiscoverResult>('/api/oci/discover', {
       method: 'POST',

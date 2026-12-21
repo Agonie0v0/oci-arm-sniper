@@ -11,12 +11,39 @@ const (
 
 // AppConfig represents the full persisted configuration stored on disk.
 type AppConfig struct {
-	Auth           AuthConfig   `json:"auth"`
-	OCI            OCIConfig    `json:"oci"`
-	ActivePresetID string       `json:"active_preset_id"`
-	Presets        []Preset     `json:"presets"`
-	Notify         NotifyConfig `json:"notify"`
-	Server         ServerConfig `json:"server"`
+	Auth           AuthConfig      `json:"auth"`
+	OCI            OCIConfig       `json:"oci"`
+	ActivePresetID string          `json:"active_preset_id"`
+	Presets        []Preset        `json:"presets"`
+	Notify         NotifyConfig    `json:"notify"`
+	RateLimit      RateLimitConfig `json:"rate_limit"`
+	Server         ServerConfig    `json:"server"`
+}
+
+// RateLimitConfig controls global OCI API request pacing, hourly quota budget,
+// response caching, and action cooldowns across all OCI endpoints.
+type RateLimitConfig struct {
+	MaxRequestsPerHour   int `json:"max_requests_per_hour"`
+	MinRequestGapMs      int `json:"min_request_gap_ms"`
+	DiscoverCacheSec     int `json:"discover_cache_sec"`
+	ActionCooldownSec    int `json:"action_cooldown_sec"`
+	ProbeCooldownSec     int `json:"probe_cooldown_sec"`
+	Global429CooldownSec int `json:"global_429_cooldown_sec"`
+}
+
+// OCIRateStatus exposes live global OCI API request telemetry and active cooldowns.
+type OCIRateStatus struct {
+	RequestsLastMinute  int            `json:"requests_last_minute"`
+	RequestsLastHour    int            `json:"requests_last_hour"`
+	RequestsToday       int            `json:"requests_today"`
+	MaxRequestsPerHour  int            `json:"max_requests_per_hour"`
+	MinRequestGapMs     int            `json:"min_request_gap_ms"`
+	BudgetRemainingHour int            `json:"budget_remaining_hour"`
+	ByCategory          map[string]int `json:"by_category"`
+	LastRequestAt       *time.Time     `json:"last_request_at,omitempty"`
+	Global429Until      *time.Time     `json:"global_429_until,omitempty"`
+	DiscoverCachedUntil *time.Time     `json:"discover_cached_until,omitempty"`
+	Cooldowns           map[string]int `json:"cooldowns"`
 }
 
 // AuthConfig stores authentication secrets on disk and is never serialized to API clients.
@@ -123,6 +150,7 @@ type SanitizedConfig struct {
 	ActivePresetID string                `json:"active_preset_id"`
 	Presets        []Preset              `json:"presets"`
 	Notify         SanitizedNotifyConfig `json:"notify"`
+	RateLimit      RateLimitConfig       `json:"rate_limit"`
 }
 
 // SanitizedOCIConfig masks sensitive OCI fields while indicating whether they are configured.

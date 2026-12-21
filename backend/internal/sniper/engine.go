@@ -21,6 +21,7 @@ type ErrorKind string
 const (
 	ErrKindCapacity  ErrorKind = "capacity"
 	ErrKindRateLimit ErrorKind = "rate_limit"
+	ErrKindBudget    ErrorKind = "budget"
 	ErrKindNetwork   ErrorKind = "network"
 	ErrKindFatal     ErrorKind = "fatal"
 )
@@ -32,6 +33,7 @@ type AttemptError struct {
 	Code         string
 	Message      string
 	OpcRequestID string
+	RetryAfter   time.Duration
 	Err          error
 }
 
@@ -119,15 +121,18 @@ type Notifier interface {
 }
 
 const (
-	defaultIPWaitTimeout       = 180 * time.Second
-	defaultMinIntervalSec      = 60
-	defaultMaxIntervalSec      = 120
-	defaultMax429Streak        = 5
-	defaultBackoff429BaseSec   = 300
-	defaultMaxNetworkStreak    = 10
-	networkBackoffBaseSec      = 30
-	networkBackoffMaxSec       = 120
-	notifySendTimeout          = 15 * time.Second
+	defaultIPWaitTimeout      = 180 * time.Second
+	defaultMinIntervalSec     = 180
+	defaultMaxIntervalSec     = 360
+	defaultMax429Streak       = 3
+	defaultBackoff429BaseSec  = 900
+	defaultMaxNetworkStreak   = 5
+	defaultAliveCheckEveryN   = 10
+	defaultAliveCheckInterval = 30 * time.Minute
+	defaultBudgetWaitDuration = 5 * time.Minute
+	networkBackoffBaseSec     = 30
+	networkBackoffMaxSec      = 120
+	notifySendTimeout         = 15 * time.Second
 )
 
 // Engine drives the OCI ARM sniping state machine.
@@ -136,6 +141,10 @@ type Engine struct {
 	logs     *LogHub
 	notifier Notifier
 	factory  CloudClientFactory
+
+	// Periodic alive-instance check throttling to minimize OCI ListInstances calls.
+	aliveCheckEveryN   int
+	aliveCheckInterval time.Duration
 
 	// Injectable hooks for deterministic unit testing.
 	nowFunc       func() time.Time
@@ -158,14 +167,16 @@ type Engine struct {
 // NewEngine constructs a new sniping engine in StateIdle.
 func NewEngine(cfg ConfigProvider, logs *LogHub, notifier Notifier, factory CloudClientFactory) *Engine {
 	return &Engine{
-		cfg:           cfg,
-		logs:          logs,
-		notifier:      notifier,
-		factory:       factory,
-		nowFunc:       time.Now,
-		sleepFunc:     defaultSleep,
-		randIntn:      rand.IntN,
-		ipWaitTimeout: defaultIPWaitTimeout,
+		cfg:                cfg,
+		logs:               logs,
+		notifier:           notifier,
+		factory:            factory,
+		aliveCheckEveryN:   defaultAliveCheckEveryN,
+		aliveCheckInterval: defaultAliveCheckInterval,
+		nowFunc:            time.Now,
+		sleepFunc:          defaultSleep,
+		randIntn:           rand.IntN,
+		ipWaitTimeout:      defaultIPWaitTimeout,
 		status: config.SniperStatus{
 			State: config.StateIdle,
 		},
@@ -350,23 +361,29 @@ func (e *Engine) HotRestartIfRunning() (bool, error) {
 	return true, nil
 }
 
-// ProbeOnce either wakes a running/cooling loop immediately, or executes a single
-// synchronous attempt (alive check + launch + IP wait on success) when idle.
+// ProbeOnce either wakes a running loop immediately (refusing during 429 cooldown),
+// or executes a single synchronous attempt (alive check + launch + IP wait on success) when idle.
 func (e *Engine) ProbeOnce(ctx context.Context) (config.SniperStatus, error) {
-	// Fast path: if already running/cooling, wake immediately without waiting on opMu.
+	// Fast path: if already running, either reject during 429 cooldown or wake immediately without waiting on opMu.
 	e.mu.Lock()
-	if e.running && (e.status.State == config.StateRunning || e.status.State == config.StateCooling429) {
-		wakeCh := e.wakeCh
+	if e.running {
 		st := cloneStatus(e.status)
-		e.mu.Unlock()
-		if wakeCh != nil {
-			select {
-			case wakeCh <- struct{}{}:
-			default:
-			}
+		if e.status.State == config.StateCooling429 {
+			e.mu.Unlock()
+			return st, errors.New("当前正处于 OCI 429 限流冷静期，禁止手动探测硬冲，请等待冷静期结束")
 		}
-		e.logInfo("收到手动探测指令，立即唤醒抢机任务")
-		return st, nil
+		if e.status.State == config.StateRunning {
+			wakeCh := e.wakeCh
+			e.mu.Unlock()
+			if wakeCh != nil {
+				select {
+				case wakeCh <- struct{}{}:
+				default:
+				}
+			}
+			e.logInfo("收到手动探测指令，立即唤醒抢机任务")
+			return st, nil
+		}
 	}
 	e.mu.Unlock()
 
@@ -375,18 +392,24 @@ func (e *Engine) ProbeOnce(ctx context.Context) (config.SniperStatus, error) {
 
 	// Re-check under opMu in case Start() raced ahead.
 	e.mu.Lock()
-	if e.running && (e.status.State == config.StateRunning || e.status.State == config.StateCooling429) {
-		wakeCh := e.wakeCh
+	if e.running {
 		st := cloneStatus(e.status)
-		e.mu.Unlock()
-		if wakeCh != nil {
-			select {
-			case wakeCh <- struct{}{}:
-			default:
-			}
+		if e.status.State == config.StateCooling429 {
+			e.mu.Unlock()
+			return st, errors.New("当前正处于 OCI 429 限流冷静期，禁止手动探测硬冲，请等待冷静期结束")
 		}
-		e.logInfo("收到手动探测指令，立即唤醒抢机任务")
-		return st, nil
+		if e.status.State == config.StateRunning {
+			wakeCh := e.wakeCh
+			e.mu.Unlock()
+			if wakeCh != nil {
+				select {
+				case wakeCh <- struct{}{}:
+				default:
+				}
+			}
+			e.logInfo("收到手动探测指令，立即唤醒抢机任务")
+			return st, nil
+		}
 	}
 	e.mu.Unlock()
 
@@ -466,6 +489,8 @@ func (e *Engine) recordProbeError(ae *AttemptError) config.SniperStatus {
 	case ErrKindRateLimit:
 		e.status.RateLimitHits++
 		e.status.State = config.StateIdle
+	case ErrKindBudget:
+		e.status.State = config.StateIdle
 	case ErrKindNetwork:
 		e.status.NetworkErrors++
 		e.status.State = config.StateIdle
@@ -480,6 +505,8 @@ func (e *Engine) recordProbeError(ae *AttemptError) config.SniperStatus {
 		e.logWarn("单次探测结果: 当前可用区暂无容量 (%s)", errText)
 	case ErrKindRateLimit:
 		e.logWarn("单次探测结果: 触发 OCI 429 限流 (%s)", errText)
+	case ErrKindBudget:
+		e.logWarn("单次探测结果: 已达到全局每小时 OCI API 安全预算上限 (%s)", errText)
 	case ErrKindNetwork:
 		e.logWarn("单次探测结果: 网络请求异常 (%s)", errText)
 	default:
@@ -543,11 +570,21 @@ func (e *Engine) runLoop(
 	}()
 
 	minIntervalSec, maxIntervalSec, max429, backoff429BaseSec, maxNetStreak := normalizeRetry(preset.Retry)
+	aliveCheckEveryN := e.aliveCheckEveryN
+	if aliveCheckEveryN <= 0 {
+		aliveCheckEveryN = defaultAliveCheckEveryN
+	}
+	aliveCheckInterval := e.aliveCheckInterval
+	if aliveCheckInterval <= 0 {
+		aliveCheckInterval = defaultAliveCheckInterval
+	}
 
 	adIdx := 0
 	rateLimitStreak := 0
 	networkStreak := 0
 	lastHeartbeat := startedAt
+	var lastAliveCheck time.Time
+	attemptsSinceAliveCheck := 0
 
 	for {
 		if ctx.Err() != nil {
@@ -565,25 +602,29 @@ func (e *Engine) runLoop(
 		// Heartbeat check.
 		e.maybeSendHeartbeat(preset, startedAt, now, &lastHeartbeat)
 
-		// Check whether a live instance already exists before launching.
-		alive, err := client.FindAliveInstance(ctx, compartmentID, preset.DisplayName)
-		if err != nil {
-			if ctx.Err() != nil {
+		// Periodically check whether a live instance already exists before launching.
+		if lastAliveCheck.IsZero() || attemptsSinceAliveCheck >= aliveCheckEveryN || now.Sub(lastAliveCheck) >= aliveCheckInterval {
+			alive, err := client.FindAliveInstance(ctx, compartmentID, preset.DisplayName)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				ae := classifyError(err)
+				if stop := e.handleAttemptError(
+					ctx, wakeCh, ae, preset, "", startedAt, deadline,
+					minIntervalSec, maxIntervalSec, max429, backoff429BaseSec, maxNetStreak,
+					&rateLimitStreak, &networkStreak,
+				); stop {
+					return
+				}
+				continue
+			}
+			if alive != nil {
+				e.completeAliveSuccess(alive, effectiveRegion, preset, startedAt)
 				return
 			}
-			ae := classifyError(err)
-			if stop := e.handleAttemptError(
-				ctx, wakeCh, ae, preset, "", startedAt, deadline,
-				minIntervalSec, maxIntervalSec, max429, backoff429BaseSec, maxNetStreak,
-				&rateLimitStreak, &networkStreak,
-			); stop {
-				return
-			}
-			continue
-		}
-		if alive != nil {
-			e.completeAliveSuccess(alive, effectiveRegion, preset, startedAt)
-			return
+			lastAliveCheck = now
+			attemptsSinceAliveCheck = 0
 		}
 
 		// Pick availability domain round-robin.
@@ -605,6 +646,7 @@ func (e *Engine) runLoop(
 			attemptNum, preset.DisplayName, ad, preset.Shape, preset.OCPUs, preset.MemoryInGBs)
 
 		res, err := client.LaunchInstance(ctx, preset, ad)
+		attemptsSinceAliveCheck++
 		if err == nil {
 			e.completeLaunchSuccess(ctx, client, res, effectiveRegion, ad, preset, startedAt)
 			return
@@ -718,6 +760,9 @@ func (e *Engine) handleAttemptError(
 		}
 		backoffSec := backoff429BaseSec * (1 << shift)
 		waitDur := time.Duration(backoffSec) * time.Second
+		if ae.RetryAfter > waitDur {
+			waitDur = ae.RetryAfter
+		}
 
 		if deadline != nil {
 			remaining := deadline.Sub(now)
@@ -749,6 +794,44 @@ func (e *Engine) handleAttemptError(
 		}
 		if woken {
 			e.logInfo("429 冷静期已被手动探测中断，立即重试")
+		}
+		return false
+
+	case ErrKindBudget:
+		waitDur := ae.RetryAfter
+		if waitDur <= 0 {
+			waitDur = defaultBudgetWaitDuration
+		}
+
+		if deadline != nil {
+			remaining := deadline.Sub(now)
+			if remaining <= 0 {
+				e.finishTimeout(preset, startedAt, now)
+				return true
+			}
+			if waitDur > remaining {
+				waitDur = remaining
+			}
+		}
+
+		nextAt := now.Add(waitDur)
+		e.mu.Lock()
+		e.status.State = config.StateRunning
+		e.status.NextAttemptAt = &nextAt
+		e.status.LastError = errText
+		st := cloneStatus(e.status)
+		e.mu.Unlock()
+
+		e.logWarn("已达到全局每小时 OCI API 安全预算上限，暂停 %s 等待配额窗口恢复（将于 %s 继续）",
+			formatDurationCN(waitDur), nextAt.Format("15:04:05"))
+		e.broadcastStatus(st)
+
+		woken, canceled := e.sleepFunc(ctx, wakeCh, waitDur)
+		if canceled {
+			return true
+		}
+		if woken {
+			e.logInfo("预算等待已被手动探测中断，立即尝试")
 		}
 		return false
 

@@ -60,7 +60,11 @@ func (f *fakeOCIClient) TestConnection(_ context.Context) (*oci.TestConnectionRe
 	return &oci.TestConnectionResult{TenancyName: "demo-tenancy", Region: "ap-tokyo-1"}, nil
 }
 
-func (f *fakeOCIClient) Discover(_ context.Context, region, _, _ string) (*oci.DiscoverResult, error) {
+func (f *fakeOCIClient) Discover(ctx context.Context, region, shape, compartmentID string) (*oci.DiscoverResult, error) {
+	return f.DiscoverWithOptions(ctx, region, shape, compartmentID, false)
+}
+
+func (f *fakeOCIClient) DiscoverWithOptions(_ context.Context, region, _, _ string, _ bool) (*oci.DiscoverResult, error) {
 	if f.discoverRes != nil {
 		return f.discoverRes, nil
 	}
@@ -260,10 +264,39 @@ func TestAPIOciDiscoverAndNotifyTestAndSSE(t *testing.T) {
 		}
 	}
 
-	// Discover
+	// Discover (first call hits OCI; second immediate call without cooldown error should be rate-limited or served from cache)
 	rec = doReq(t, srv, http.MethodPost, "/api/oci/discover", map[string]string{"region": "ap-tokyo-1"}, cookie)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "AP-TOKYO-1-AD-1") {
 		t.Fatalf("discover failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Rate status endpoint
+	rec = doReq(t, srv, http.MethodGet, "/api/oci/rate-status", nil, cookie)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"max_requests_per_hour":60`) {
+		t.Fatalf("rate-status failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Update rate-limit config
+	rec = doReq(t, srv, http.MethodPut, "/api/config/rate-limit", config.RateLimitConfig{
+		MaxRequestsPerHour:   45,
+		MinRequestGapMs:      2000,
+		DiscoverCacheSec:     600,
+		ActionCooldownSec:    30,
+		ProbeCooldownSec:     60,
+		Global429CooldownSec: 900,
+	}, cookie)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"max_requests_per_hour":45`) {
+		t.Fatalf("update rate-limit failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Back-to-back OCI test enforces action cooldown (2nd immediate call returns 429)
+	rec = doReq(t, srv, http.MethodPost, "/api/oci/test", nil, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first oci test failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doReq(t, srv, http.MethodPost, "/api/oci/test", nil, cookie)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("second immediate oci test = %d, want 429 cooldown", rec.Code)
 	}
 
 	// Preflight

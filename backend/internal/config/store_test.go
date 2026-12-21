@@ -278,8 +278,8 @@ func TestPresetCRUDAndValidation(t *testing.T) {
 
 	validRetry := RetryConfig{
 		MaxHours:              24,
-		MinIntervalSec:        30,
-		MaxIntervalSec:        60,
+		MinIntervalSec:        60,
+		MaxIntervalSec:        120,
 		Max429Streak:          2,
 		Backoff429BaseSec:     120,
 		MaxNetworkErrorStreak: 3,
@@ -294,12 +294,12 @@ func TestPresetCRUDAndValidation(t *testing.T) {
 		{"empty display name", Preset{Name: "p", Shape: "VM.Standard.A1.Flex", Retry: validRetry}},
 		{"empty shape", Preset{Name: "p", DisplayName: "ARM", Retry: validRetry}},
 		{"boot volume too small", Preset{Name: "p", DisplayName: "ARM", Shape: "VM.Standard.A1.Flex", BootVolumeSizeInGBs: 30, Retry: validRetry}},
-		{"min interval < 10", Preset{Name: "p", DisplayName: "ARM", Shape: "VM.Standard.A1.Flex", Retry: RetryConfig{MaxHours: 1, MinIntervalSec: 5, MaxIntervalSec: 60, Max429Streak: 1, Backoff429BaseSec: 60, MaxNetworkErrorStreak: 1}}},
-		{"max < min interval", Preset{Name: "p", DisplayName: "ARM", Shape: "VM.Standard.A1.Flex", Retry: RetryConfig{MaxHours: 1, MinIntervalSec: 60, MaxIntervalSec: 30, Max429Streak: 1, Backoff429BaseSec: 60, MaxNetworkErrorStreak: 1}}},
-		{"negative max hours", Preset{Name: "p", DisplayName: "ARM", Shape: "VM.Standard.A1.Flex", Retry: RetryConfig{MaxHours: -1, MinIntervalSec: 10, MaxIntervalSec: 20, Max429Streak: 1, Backoff429BaseSec: 60, MaxNetworkErrorStreak: 1}}},
-		{"max429 < 1", Preset{Name: "p", DisplayName: "ARM", Shape: "VM.Standard.A1.Flex", Retry: RetryConfig{MaxHours: 0, MinIntervalSec: 10, MaxIntervalSec: 20, Max429Streak: 0, Backoff429BaseSec: 60, MaxNetworkErrorStreak: 1}}},
-		{"backoff < 60", Preset{Name: "p", DisplayName: "ARM", Shape: "VM.Standard.A1.Flex", Retry: RetryConfig{MaxHours: 0, MinIntervalSec: 10, MaxIntervalSec: 20, Max429Streak: 1, Backoff429BaseSec: 30, MaxNetworkErrorStreak: 1}}},
-		{"network streak < 1", Preset{Name: "p", DisplayName: "ARM", Shape: "VM.Standard.A1.Flex", Retry: RetryConfig{MaxHours: 0, MinIntervalSec: 10, MaxIntervalSec: 20, Max429Streak: 1, Backoff429BaseSec: 60, MaxNetworkErrorStreak: 0}}},
+		{"min interval < 60", Preset{Name: "p", DisplayName: "ARM", Shape: "VM.Standard.A1.Flex", Retry: RetryConfig{MaxHours: 1, MinIntervalSec: 30, MaxIntervalSec: 60, Max429Streak: 1, Backoff429BaseSec: 60, MaxNetworkErrorStreak: 1}}},
+		{"max < min interval", Preset{Name: "p", DisplayName: "ARM", Shape: "VM.Standard.A1.Flex", Retry: RetryConfig{MaxHours: 1, MinIntervalSec: 120, MaxIntervalSec: 60, Max429Streak: 1, Backoff429BaseSec: 60, MaxNetworkErrorStreak: 1}}},
+		{"negative max hours", Preset{Name: "p", DisplayName: "ARM", Shape: "VM.Standard.A1.Flex", Retry: RetryConfig{MaxHours: -1, MinIntervalSec: 60, MaxIntervalSec: 120, Max429Streak: 1, Backoff429BaseSec: 60, MaxNetworkErrorStreak: 1}}},
+		{"max429 < 1", Preset{Name: "p", DisplayName: "ARM", Shape: "VM.Standard.A1.Flex", Retry: RetryConfig{MaxHours: 0, MinIntervalSec: 60, MaxIntervalSec: 120, Max429Streak: 0, Backoff429BaseSec: 60, MaxNetworkErrorStreak: 1}}},
+		{"backoff < 60", Preset{Name: "p", DisplayName: "ARM", Shape: "VM.Standard.A1.Flex", Retry: RetryConfig{MaxHours: 0, MinIntervalSec: 60, MaxIntervalSec: 120, Max429Streak: 1, Backoff429BaseSec: 30, MaxNetworkErrorStreak: 1}}},
+		{"network streak < 1", Preset{Name: "p", DisplayName: "ARM", Shape: "VM.Standard.A1.Flex", Retry: RetryConfig{MaxHours: 0, MinIntervalSec: 60, MaxIntervalSec: 120, Max429Streak: 1, Backoff429BaseSec: 60, MaxNetworkErrorStreak: 0}}},
 	}
 	for _, tc := range badCases {
 		if err := ValidatePreset(tc.preset); err == nil {

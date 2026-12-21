@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import {
   FileText,
+  Gauge,
   KeyRound,
   Upload,
   CheckCircle2,
@@ -14,7 +15,11 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { api } from '../api/client';
-import type { OciTestResult, SanitizedConfig } from '../types/api';
+import type {
+  OciTestResult,
+  RateLimitConfig,
+  SanitizedConfig,
+} from '../types/api';
 import { COMMON_OCI_REGIONS } from '../constants/oci';
 import type { ToastKind } from '../components/Toast';
 
@@ -26,6 +31,15 @@ interface AccountPageProps {
 
 const KEEP_TOKEN = '__KEEP__';
 const CLEAR_TOKEN = '__CLEAR__';
+
+const DEFAULT_RATE_LIMIT: RateLimitConfig = {
+  max_requests_per_hour: 60,
+  min_request_gap_ms: 1500,
+  discover_cache_sec: 600,
+  action_cooldown_sec: 30,
+  probe_cooldown_sec: 60,
+  global_429_cooldown_sec: 900,
+};
 
 function lifecycleBadge(state: string): string {
   const upper = (state || '').toUpperCase();
@@ -66,6 +80,10 @@ export function AccountPage({
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<OciTestResult | null>(null);
 
+  const [rateLimit, setRateLimit] =
+    useState<RateLimitConfig>(DEFAULT_RATE_LIMIT);
+  const [savingRateLimit, setSavingRateLimit] = useState(false);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -77,6 +95,28 @@ export function AccountPage({
     setCompartmentId(config.oci.compartment_id || '');
     setPassphraseInput('');
     setClearPassphrase(false);
+    if (config.rate_limit) {
+      setRateLimit({
+        max_requests_per_hour:
+          config.rate_limit.max_requests_per_hour ??
+          DEFAULT_RATE_LIMIT.max_requests_per_hour,
+        min_request_gap_ms:
+          config.rate_limit.min_request_gap_ms ??
+          DEFAULT_RATE_LIMIT.min_request_gap_ms,
+        discover_cache_sec:
+          config.rate_limit.discover_cache_sec ??
+          DEFAULT_RATE_LIMIT.discover_cache_sec,
+        action_cooldown_sec:
+          config.rate_limit.action_cooldown_sec ??
+          DEFAULT_RATE_LIMIT.action_cooldown_sec,
+        probe_cooldown_sec:
+          config.rate_limit.probe_cooldown_sec ??
+          DEFAULT_RATE_LIMIT.probe_cooldown_sec,
+        global_429_cooldown_sec:
+          config.rate_limit.global_429_cooldown_sec ??
+          DEFAULT_RATE_LIMIT.global_429_cooldown_sec,
+      });
+    }
   }, [config]);
 
   const handleParseConfig = async () => {
@@ -157,6 +197,66 @@ export function AccountPage({
       onToast('error', '上传私钥失败', err instanceof Error ? err.message : undefined);
     } finally {
       setUploadingKey(false);
+    }
+  };
+
+  const handleSaveRateLimit = async () => {
+    setSavingRateLimit(true);
+    try {
+      const clamp = (val: number, min: number, max: number, fallback: number) =>
+        Number.isFinite(val) ? Math.min(max, Math.max(min, Math.round(val))) : fallback;
+
+      const payload: RateLimitConfig = {
+        max_requests_per_hour: clamp(
+          Number(rateLimit.max_requests_per_hour),
+          0,
+          1000,
+          DEFAULT_RATE_LIMIT.max_requests_per_hour
+        ),
+        min_request_gap_ms: clamp(
+          Number(rateLimit.min_request_gap_ms),
+          500,
+          30000,
+          DEFAULT_RATE_LIMIT.min_request_gap_ms
+        ),
+        discover_cache_sec: clamp(
+          Number(rateLimit.discover_cache_sec),
+          30,
+          86400,
+          DEFAULT_RATE_LIMIT.discover_cache_sec
+        ),
+        action_cooldown_sec: clamp(
+          Number(rateLimit.action_cooldown_sec),
+          5,
+          600,
+          DEFAULT_RATE_LIMIT.action_cooldown_sec
+        ),
+        probe_cooldown_sec: clamp(
+          Number(rateLimit.probe_cooldown_sec),
+          10,
+          3600,
+          DEFAULT_RATE_LIMIT.probe_cooldown_sec
+        ),
+        global_429_cooldown_sec: clamp(
+          Number(rateLimit.global_429_cooldown_sec),
+          60,
+          14400,
+          DEFAULT_RATE_LIMIT.global_429_cooldown_sec
+        ),
+      };
+
+      const saved = await api.updateRateLimit(payload);
+      setRateLimit(saved);
+      await onRefreshConfig();
+      onToast('success', '全局频率保护参数已保存');
+    } catch (err) {
+      onToast(
+        'error',
+        '保存频率保护参数失败',
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setSavingRateLimit(false);
     }
   };
 
@@ -468,6 +568,167 @@ export function AccountPage({
               )}
               上传并保存私钥
             </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Global OCI Rate Limit Protection Card */}
+      <div className="glass-card p-5">
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-slate-200/70 pb-4 dark:border-white/10">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-indigo-200/80 bg-indigo-50/90 text-indigo-600 dark:border-indigo-400/20 dark:bg-indigo-500/15 dark:text-indigo-300">
+              <Gauge className="h-4 w-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                全局 OCI 访问频率保护
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                统一约束所有 OCI 接口调用预算、请求错峰、资源缓存与 429 熔断冷却时长
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleSaveRateLimit}
+            disabled={savingRateLimit}
+            className="btn-primary py-1.5 text-xs"
+          >
+            {savingRateLimit ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Save className="h-3.5 w-3.5" />
+            )}
+            保存频率保护
+          </button>
+        </div>
+
+        <div className="glass-inset grid grid-cols-1 gap-4 p-4 sm:grid-cols-2 lg:grid-cols-3">
+          <div>
+            <label className="label-base">每小时最大 OCI 请求数</label>
+            <input
+              type="number"
+              min={0}
+              max={1000}
+              step={1}
+              value={rateLimit.max_requests_per_hour}
+              onChange={(e) =>
+                setRateLimit((prev) => ({
+                  ...prev,
+                  max_requests_per_hour: Number(e.target.value),
+                }))
+              }
+              className="input-base font-mono text-xs"
+            />
+            <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+              覆盖下单、查实例、探测、预检等所有 OCI 接口；0 为不限
+            </p>
+          </div>
+
+          <div>
+            <label className="label-base">全局最小请求错峰间隔 (ms)</label>
+            <input
+              type="number"
+              min={500}
+              max={30000}
+              step={100}
+              value={rateLimit.min_request_gap_ms}
+              onChange={(e) =>
+                setRateLimit((prev) => ({
+                  ...prev,
+                  min_request_gap_ms: Number(e.target.value),
+                }))
+              }
+              className="input-base font-mono text-xs"
+            />
+            <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+              范围 500~30000 ms，默认 1500 ms
+            </p>
+          </div>
+
+          <div>
+            <label className="label-base">云端资源缓存时长 (秒)</label>
+            <input
+              type="number"
+              min={30}
+              max={86400}
+              step={30}
+              value={rateLimit.discover_cache_sec}
+              onChange={(e) =>
+                setRateLimit((prev) => ({
+                  ...prev,
+                  discover_cache_sec: Number(e.target.value),
+                }))
+              }
+              className="input-base font-mono text-xs"
+            />
+            <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+              范围 30~86400 秒，默认 600 秒（10 分钟）
+            </p>
+          </div>
+
+          <div>
+            <label className="label-base">测试/预检冷却 (秒)</label>
+            <input
+              type="number"
+              min={5}
+              max={600}
+              step={5}
+              value={rateLimit.action_cooldown_sec}
+              onChange={(e) =>
+                setRateLimit((prev) => ({
+                  ...prev,
+                  action_cooldown_sec: Number(e.target.value),
+                }))
+              }
+              className="input-base font-mono text-xs"
+            />
+            <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+              范围 5~600 秒，默认 30 秒
+            </p>
+          </div>
+
+          <div>
+            <label className="label-base">手动探测冷却 (秒)</label>
+            <input
+              type="number"
+              min={10}
+              max={3600}
+              step={10}
+              value={rateLimit.probe_cooldown_sec}
+              onChange={(e) =>
+                setRateLimit((prev) => ({
+                  ...prev,
+                  probe_cooldown_sec: Number(e.target.value),
+                }))
+              }
+              className="input-base font-mono text-xs"
+            />
+            <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+              范围 10~3600 秒，默认 60 秒
+            </p>
+          </div>
+
+          <div>
+            <label className="label-base">全局 429 熔断冷却 (秒)</label>
+            <input
+              type="number"
+              min={60}
+              max={14400}
+              step={60}
+              value={rateLimit.global_429_cooldown_sec}
+              onChange={(e) =>
+                setRateLimit((prev) => ({
+                  ...prev,
+                  global_429_cooldown_sec: Number(e.target.value),
+                }))
+              }
+              className="input-base font-mono text-xs"
+            />
+            <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+              范围 60~14400 秒，默认 900 秒（15 分钟）
+            </p>
           </div>
         </div>
       </div>

@@ -32,6 +32,7 @@ type Server struct {
 	engine     *sniper.Engine
 	logs       *sniper.LogHub
 	notifier   notify.Notifier
+	rateGuard  *oci.RateGuard
 	ociFactory OCIFactory
 	staticDir  string
 	mux        *http.ServeMux
@@ -44,15 +45,24 @@ type Options struct {
 	Engine     *sniper.Engine
 	Logs       *sniper.LogHub
 	Notifier   notify.Notifier
+	RateGuard  *oci.RateGuard
 	OCIFactory OCIFactory
 	StaticDir  string
 }
 
 // NewServer constructs a fully wired HTTP handler for oci-arm-sniper.
 func NewServer(opts Options) *Server {
+	rateGuard := opts.RateGuard
+	if rateGuard == nil && opts.Store != nil {
+		rateGuard = oci.NewRateGuard(func() config.RateLimitConfig {
+			return opts.Store.Get().RateLimit
+		})
+	}
 	factory := opts.OCIFactory
 	if factory == nil {
-		factory = oci.NewClient
+		factory = func(cfg config.OCIConfig, regionOverride string) (oci.Client, error) {
+			return oci.NewClientWithGuard(cfg, regionOverride, rateGuard)
+		}
 	}
 	s := &Server{
 		store:      opts.Store,
@@ -60,6 +70,7 @@ func NewServer(opts Options) *Server {
 		engine:     opts.Engine,
 		logs:       opts.Logs,
 		notifier:   opts.Notifier,
+		rateGuard:  rateGuard,
 		ociFactory: factory,
 		staticDir:  strings.TrimSpace(opts.StaticDir),
 		mux:        http.NewServeMux(),
@@ -94,6 +105,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/config/oci/key", protect(s.handleUploadOCIKey))
 	s.mux.Handle("POST /api/config/ssh/generate", protect(s.handleGenerateSSHKey))
 	s.mux.Handle("PUT /api/config/notify", protect(s.handleUpdateNotify))
+	s.mux.Handle("PUT /api/config/rate-limit", protect(s.handleUpdateRateLimit))
 
 	s.mux.Handle("GET /api/presets", protect(s.handleListPresets))
 	s.mux.Handle("POST /api/presets", protect(s.handleCreatePreset))
@@ -101,6 +113,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("DELETE /api/presets/{id}", protect(s.handleDeletePreset))
 	s.mux.Handle("POST /api/presets/{id}/activate", protect(s.handleActivatePreset))
 
+	s.mux.Handle("GET /api/oci/rate-status", protect(s.handleOCIRateStatus))
 	s.mux.Handle("POST /api/oci/test", protect(s.handleOCITest))
 	s.mux.Handle("POST /api/oci/discover", protect(s.handleOCIDiscover))
 
@@ -319,6 +332,33 @@ func (s *Server) handleUpdateNotify(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, http.StatusOK, s.store.Sanitized().Notify)
 }
 
+func (s *Server) handleUpdateRateLimit(w http.ResponseWriter, r *http.Request) {
+	var body config.RateLimitConfig
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.store.UpdateRateLimit(body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	rl := s.store.Get().RateLimit
+	s.logs.Info("全局 OCI 频率保护配置已更新（每小时上限: %d 次，最小请求间隔: %dms，资源缓存: %ds）",
+		rl.MaxRequestsPerHour, rl.MinRequestGapMs, rl.DiscoverCacheSec)
+	writeOK(w, http.StatusOK, rl)
+}
+
+func (s *Server) handleOCIRateStatus(w http.ResponseWriter, _ *http.Request) {
+	if s.rateGuard == nil {
+		writeOK(w, http.StatusOK, config.OCIRateStatus{
+			ByCategory: map[string]int{},
+			Cooldowns:  map[string]int{},
+		})
+		return
+	}
+	writeOK(w, http.StatusOK, s.rateGuard.Status())
+}
+
 func (s *Server) handleListPresets(w http.ResponseWriter, _ *http.Request) {
 	cfg := s.store.Get()
 	writeOK(w, http.StatusOK, map[string]any{
@@ -409,16 +449,49 @@ func (s *Server) handleActivatePreset(w http.ResponseWriter, r *http.Request) {
 
 // --- OCI discovery & connectivity handlers ---
 
+func writeOCIActionErr(w http.ResponseWriter, prefix string, err error) {
+	var rgErr *oci.RateGuardError
+	if errors.As(err, &rgErr) {
+		writeErr(w, http.StatusTooManyRequests, rgErr.Error())
+		return
+	}
+	writeErr(w, http.StatusBadGateway, fmt.Sprintf("%s: %v", prefix, err))
+}
+
 func (s *Server) handleOCITest(w http.ResponseWriter, r *http.Request) {
-	cfg := s.store.Get().OCI
-	client, err := s.ociFactory(cfg, "")
+	appCfg := s.store.Get()
+	if s.rateGuard != nil {
+		cooldown := time.Duration(appCfg.RateLimit.ActionCooldownSec) * time.Second
+		release, err := s.rateGuard.TryBeginAction("test", cooldown)
+		if err != nil {
+			writeErr(w, http.StatusTooManyRequests, err.Error())
+			return
+		}
+		markCooldown := false
+		defer func() { release(markCooldown) }()
+		client, err := s.ociFactory(appCfg.OCI, "")
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("初始化 OCI 客户端失败: %v", err))
+			return
+		}
+		markCooldown = true
+		res, err := client.TestConnection(r.Context())
+		if err != nil {
+			writeOCIActionErr(w, "OCI 连接测试失败", err)
+			return
+		}
+		writeOK(w, http.StatusOK, res)
+		return
+	}
+
+	client, err := s.ociFactory(appCfg.OCI, "")
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("初始化 OCI 客户端失败: %v", err))
 		return
 	}
 	res, err := client.TestConnection(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, fmt.Sprintf("OCI 连接测试失败: %v", err))
+		writeOCIActionErr(w, "OCI 连接测试失败", err)
 		return
 	}
 	writeOK(w, http.StatusOK, res)
@@ -429,6 +502,7 @@ func (s *Server) handleOCIDiscover(w http.ResponseWriter, r *http.Request) {
 		Region        string `json:"region"`
 		Shape         string `json:"shape"`
 		CompartmentID string `json:"compartment_id"`
+		ForceRefresh  bool   `json:"force_refresh"`
 	}
 	// Body is optional for discover.
 	if r.ContentLength != 0 {
@@ -437,7 +511,8 @@ func (s *Server) handleOCIDiscover(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	cfg := s.store.Get().OCI
+	appCfg := s.store.Get()
+	cfg := appCfg.OCI
 	region := strings.TrimSpace(body.Region)
 	if region == "" {
 		region = cfg.Region
@@ -451,14 +526,47 @@ func (s *Server) handleOCIDiscover(w http.ResponseWriter, r *http.Request) {
 		shape = "VM.Standard.A1.Flex"
 	}
 
+	// Serve fresh cache directly without touching OCI or consuming cooldown.
+	if !body.ForceRefresh && s.rateGuard != nil {
+		cacheKey := fmt.Sprintf("%s|%s|%s", region, shape, compartmentID)
+		if cached, ok := s.rateGuard.GetDiscoverCache(cacheKey); ok {
+			writeOK(w, http.StatusOK, cached)
+			return
+		}
+	}
+
+	if s.rateGuard != nil {
+		cooldown := time.Duration(appCfg.RateLimit.ActionCooldownSec) * time.Second
+		release, err := s.rateGuard.TryBeginAction("discover", cooldown)
+		if err != nil {
+			writeErr(w, http.StatusTooManyRequests, err.Error())
+			return
+		}
+		markCooldown := false
+		defer func() { release(markCooldown) }()
+		client, err := s.ociFactory(cfg, region)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("初始化 OCI 客户端失败: %v", err))
+			return
+		}
+		markCooldown = true
+		res, err := client.DiscoverWithOptions(r.Context(), region, shape, compartmentID, body.ForceRefresh)
+		if err != nil {
+			writeOCIActionErr(w, "拉取云端资源失败", err)
+			return
+		}
+		writeOK(w, http.StatusOK, res)
+		return
+	}
+
 	client, err := s.ociFactory(cfg, region)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("初始化 OCI 客户端失败: %v", err))
 		return
 	}
-	res, err := client.Discover(r.Context(), region, shape, compartmentID)
+	res, err := client.DiscoverWithOptions(r.Context(), region, shape, compartmentID, body.ForceRefresh)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, fmt.Sprintf("拉取云端资源失败: %v", err))
+		writeOCIActionErr(w, "拉取云端资源失败", err)
 		return
 	}
 	writeOK(w, http.StatusOK, res)
@@ -503,8 +611,44 @@ func (s *Server) handleSniperPreflight(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "未找到激活的预选方案")
 		return
 	}
-	cfg := s.store.Get().OCI
+	appCfg := s.store.Get()
+	cfg := appCfg.OCI
 	region := preset.EffectiveRegion(cfg.Region)
+
+	if s.rateGuard != nil {
+		cooldown := time.Duration(appCfg.RateLimit.ActionCooldownSec) * time.Second
+		release, err := s.rateGuard.TryBeginAction("preflight", cooldown)
+		if err != nil {
+			writeErr(w, http.StatusTooManyRequests, err.Error())
+			return
+		}
+		markCooldown := false
+		defer func() { release(markCooldown) }()
+
+		client, err := s.ociFactory(cfg, region)
+		if err != nil {
+			writeOK(w, http.StatusOK, &oci.PreflightResult{
+				Passed: false,
+				Checks: []oci.PreflightCheck{
+					{
+						Name:    "OCI 客户端初始化",
+						Passed:  false,
+						Message: err.Error(),
+					},
+				},
+			})
+			return
+		}
+		markCooldown = true
+		res, err := client.Preflight(r.Context(), preset)
+		if err != nil {
+			writeOCIActionErr(w, "预检执行失败", err)
+			return
+		}
+		writeOK(w, http.StatusOK, res)
+		return
+	}
+
 	client, err := s.ociFactory(cfg, region)
 	if err != nil {
 		writeOK(w, http.StatusOK, &oci.PreflightResult{
@@ -521,7 +665,7 @@ func (s *Server) handleSniperPreflight(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := client.Preflight(r.Context(), preset)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, fmt.Sprintf("预检执行失败: %v", err))
+		writeOCIActionErr(w, "预检执行失败", err)
 		return
 	}
 	writeOK(w, http.StatusOK, res)
@@ -546,6 +690,26 @@ func (s *Server) handleSniperStop(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleSniperProbe(w http.ResponseWriter, r *http.Request) {
+	if s.rateGuard != nil {
+		cooldown := time.Duration(s.store.Get().RateLimit.ProbeCooldownSec) * time.Second
+		release, err := s.rateGuard.TryBeginAction("probe", cooldown)
+		if err != nil {
+			writeErr(w, http.StatusTooManyRequests, err.Error())
+			return
+		}
+		markCooldown := false
+		defer func() { release(markCooldown) }()
+
+		status, err := s.engine.ProbeOnce(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		markCooldown = true
+		writeOK(w, http.StatusOK, status)
+		return
+	}
+
 	status, err := s.engine.ProbeOnce(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())

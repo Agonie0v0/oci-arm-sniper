@@ -12,6 +12,8 @@ import {
   RefreshCw,
   Server,
   ServerCrash,
+  Shield,
+  ShieldAlert,
   ShieldCheck,
   Sliders,
   Sparkles,
@@ -22,6 +24,7 @@ import {
 import { api } from '../api/client';
 import type {
   LogEntry,
+  OciRateStatus,
   PreflightResult,
   SanitizedConfig,
   SniperStatus,
@@ -38,6 +41,7 @@ import {
 export interface DashboardPageProps {
   config: SanitizedConfig | null;
   status: SniperStatus;
+  rateStatus: OciRateStatus | null;
   logs: LogEntry[];
   sseState: SseState;
   preflight: PreflightResult | null;
@@ -49,9 +53,19 @@ export interface DashboardPageProps {
   onNavigateTab: (tab: 'dashboard' | 'presets' | 'account' | 'notify') => void;
 }
 
+const RATE_CATEGORIES: Array<{ key: string; label: string }> = [
+  { key: 'launch', label: '下单 (launch)' },
+  { key: 'instance_check', label: '查实例 (instance_check)' },
+  { key: 'discover', label: '资源探测 (discover)' },
+  { key: 'preflight', label: '预检 (preflight)' },
+  { key: 'test', label: '测试 (test)' },
+  { key: 'ip_wait', label: '查 IP (ip_wait)' },
+];
+
 export function DashboardPage({
   config,
   status,
+  rateStatus,
   logs,
   sseState,
   preflight,
@@ -118,6 +132,55 @@ export function DashboardPage({
   const hasAds = availabilityDomains.length > 0;
   const presetIncomplete =
     !activePreset || !hasSubnet || !hasImage || !hasAds;
+
+  // Global OCI API Rate Guard computed state
+  const global429UntilMs = rateStatus?.global_429_until
+    ? Date.parse(rateStatus.global_429_until)
+    : Number.NaN;
+  const isGlobal429Active =
+    !Number.isNaN(global429UntilMs) && global429UntilMs > nowMs;
+  const global429Countdown = isGlobal429Active
+    ? formatCountdownMs(rateStatus?.global_429_until, nowMs)
+    : null;
+
+  const reqLastHour = rateStatus?.requests_last_hour ?? 0;
+  const maxReqPerHour =
+    rateStatus?.max_requests_per_hour ??
+    config?.rate_limit?.max_requests_per_hour ??
+    0;
+  const reqToday = rateStatus?.requests_today ?? 0;
+  const minGapMs =
+    rateStatus?.min_request_gap_ms ??
+    config?.rate_limit?.min_request_gap_ms ??
+    1500;
+  const budgetRatio =
+    maxReqPerHour > 0 ? Math.min(1, reqLastHour / maxReqPerHour) : 0;
+  const budgetPercent = Math.round(budgetRatio * 100);
+
+  const rateGuardBadge = useMemo(() => {
+    if (isGlobal429Active || status.state === 'cooling_429') {
+      return {
+        label: '全局 429 冷却中',
+        dot: 'bg-rose-500 animate-pulse',
+        cls: 'border-rose-300/75 bg-rose-500/[0.12] text-rose-700 dark:border-rose-400/30 dark:bg-rose-500/15 dark:text-rose-300',
+        barCls: 'from-rose-500 to-pink-500',
+      };
+    }
+    if (maxReqPerHour > 0 && budgetRatio >= 0.75) {
+      return {
+        label: '接近上限',
+        dot: 'bg-amber-500 animate-pulse',
+        cls: 'border-amber-300/75 bg-amber-500/[0.12] text-amber-700 dark:border-amber-400/30 dark:bg-amber-500/15 dark:text-amber-300',
+        barCls: 'from-amber-500 to-orange-400',
+      };
+    }
+    return {
+      label: '预算充足',
+      dot: 'bg-emerald-500',
+      cls: 'border-emerald-300/75 bg-emerald-500/[0.12] text-emerald-700 dark:border-emerald-400/30 dark:bg-emerald-500/15 dark:text-emerald-300',
+      barCls: 'from-emerald-500 to-teal-400',
+    };
+  }, [isGlobal429Active, status.state, maxReqPerHour, budgetRatio]);
 
   const handleCopy = async (key: string, text: string, label: string) => {
     const ok = await copyToClipboard(text);
@@ -727,6 +790,136 @@ export function DashboardPage({
           </div>
         </section>
       </div>
+
+      {/* Global OCI API Rate Guard Card */}
+      <section className="glass-card p-5">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <Shield className="h-4 w-4 text-indigo-500 dark:text-indigo-400" />
+            <h2 className="text-[15px] font-semibold text-slate-900 dark:text-slate-100">
+              OCI API 频率守卫
+            </h2>
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${rateGuardBadge.cls}`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${rateGuardBadge.dot}`}
+              />
+              {rateGuardBadge.label}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onNavigateTab('account')}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200/85 bg-white/80 px-2.5 py-1 text-xs font-medium text-slate-700 shadow-sm transition-all hover:border-slate-300 hover:bg-white dark:border-white/[0.12] dark:bg-white/[0.07] dark:text-slate-200 dark:hover:bg-white/[0.12]"
+          >
+            <Sliders className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
+            调整频率阈值
+          </button>
+        </div>
+
+        {/* Active Global 429 Lock Countdown Banner */}
+        {isGlobal429Active && (
+          <div
+            role="alert"
+            className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-300/80 bg-rose-50/85 px-4 py-3 text-xs text-rose-900 shadow-sm backdrop-blur-md dark:border-rose-400/30 dark:bg-rose-500/[0.12] dark:text-rose-100"
+          >
+            <div className="flex items-start gap-2.5">
+              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
+              <div className="leading-relaxed">
+                <span className="font-semibold text-rose-800 dark:text-rose-200">
+                  已触发 OCI 全局 429 熔断保护：
+                </span>
+                所有非必要探测与手动硬冲已暂停，避免账号触发持续限流。
+                <span className="ml-1.5 text-rose-700/80 dark:text-rose-300/80">
+                  预计解除时间 {formatDateTime(rateStatus?.global_429_until)}
+                </span>
+              </div>
+            </div>
+            <div className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-rose-300/80 bg-white/80 px-3 py-1 font-mono text-xs font-semibold text-rose-700 dark:border-rose-400/30 dark:bg-rose-950/50 dark:text-rose-200">
+              <Clock className="h-3.5 w-3.5" />
+              剩余冷却 {global429Countdown}
+            </div>
+          </div>
+        )}
+
+        {/* Hourly Budget Progress Inset */}
+        <div className="glass-inset p-4">
+          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-slate-500 dark:text-slate-400">
+                近 1 小时请求：
+              </span>
+              <span className="font-mono text-sm font-semibold text-slate-900 dark:text-white">
+                {reqLastHour} / {maxReqPerHour > 0 ? maxReqPerHour : '不限'}
+              </span>
+              {maxReqPerHour > 0 && (
+                <span className="rounded-md bg-white/80 px-1.5 py-0.5 font-mono text-[11px] font-medium text-slate-600 dark:bg-white/[0.06] dark:text-slate-300">
+                  {budgetPercent}%
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-500 dark:text-slate-400">
+              <span>
+                今日总计：
+                <strong className="font-mono font-semibold text-slate-800 dark:text-slate-100">
+                  {reqToday} 次
+                </strong>
+              </span>
+              <span className="text-slate-300 dark:text-slate-600">·</span>
+              <span>
+                最小请求间隔：
+                <strong className="font-mono font-semibold text-slate-800 dark:text-slate-100">
+                  {minGapMs}ms
+                </strong>
+              </span>
+            </div>
+          </div>
+
+          {/* Progress Bar */}
+          <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-slate-200/80 dark:bg-white/10">
+            <div
+              className={`h-full rounded-full bg-gradient-to-r transition-all duration-500 ${rateGuardBadge.barCls}`}
+              style={{
+                width:
+                  maxReqPerHour > 0
+                    ? `${Math.min(100, Math.max(reqLastHour > 0 ? 3 : 0, budgetPercent))}%`
+                    : reqLastHour > 0
+                      ? '14%'
+                      : '0%',
+              }}
+            />
+          </div>
+
+          {/* Category Breakdown Chips */}
+          <div className="mt-3.5 flex flex-wrap items-center gap-2 border-t border-slate-200/70 pt-3 dark:border-white/[0.08]">
+            {RATE_CATEGORIES.map((cat) => {
+              const count = rateStatus?.by_category?.[cat.key] ?? 0;
+              return (
+                <div
+                  key={cat.key}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-slate-200/80 bg-white/75 px-2.5 py-1 text-[11px] shadow-[inset_0_1px_0_rgba(255,255,255,0.9)] dark:border-white/[0.08] dark:bg-white/[0.05] dark:shadow-none"
+                >
+                  <span className="text-slate-600 dark:text-slate-300">
+                    {cat.label}
+                  </span>
+                  <span
+                    className={`font-mono font-semibold ${
+                      count > 0
+                        ? 'text-indigo-600 dark:text-indigo-300'
+                        : 'text-slate-400 dark:text-slate-500'
+                    }`}
+                  >
+                    {count}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </section>
 
       {/* Bottom Full-Width Card: Real-time SSE Log Terminal */}
       <LogTerminal

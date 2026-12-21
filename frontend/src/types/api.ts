@@ -79,11 +79,35 @@ export interface SanitizedNotifyConfig {
   wecom: SanitizedWecomConfig;
 }
 
+export interface RateLimitConfig {
+  max_requests_per_hour: number;
+  min_request_gap_ms: number;
+  discover_cache_sec: number;
+  action_cooldown_sec: number;
+  probe_cooldown_sec: number;
+  global_429_cooldown_sec: number;
+}
+
+export interface OciRateStatus {
+  requests_last_minute: number;
+  requests_last_hour: number;
+  requests_today: number;
+  max_requests_per_hour: number;
+  min_request_gap_ms: number;
+  budget_remaining_hour: number;
+  by_category: Record<string, number>;
+  last_request_at?: string;
+  global_429_until?: string;
+  discover_cached_until?: string;
+  cooldowns: Record<string, number>;
+}
+
 export interface SanitizedConfig {
   oci: SanitizedOciConfig;
   active_preset_id: string;
   presets: Preset[];
   notify: SanitizedNotifyConfig;
+  rate_limit: RateLimitConfig;
 }
 
 export interface OciUpdatePayload {
@@ -169,6 +193,8 @@ export interface OciDiscoverResult {
   subnets: SubnetItem[];
   images: ImageItem[];
   instances: InstanceSummary[];
+  from_cache?: boolean;
+  cached_until?: string;
 }
 
 export interface NotifyTestChannelResult {

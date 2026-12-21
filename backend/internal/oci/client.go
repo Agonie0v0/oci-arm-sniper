@@ -22,7 +22,10 @@ import (
 
 const (
 	defaultMaxDiscoveredImages = 50
-	waitInstancePollInterval   = 5 * time.Second
+	waitInstancePollInterval   = 15 * time.Second
+	waitInstanceInitialDelay   = 10 * time.Second
+	maxPaginationPages         = 5
+	testConnectionMaxIPFetch   = 5
 )
 
 // SubnetItem represents a discovered OCI subnet.
@@ -69,6 +72,8 @@ type DiscoverResult struct {
 	Subnets             []SubnetItem      `json:"subnets"`
 	Images              []ImageItem       `json:"images"`
 	Instances           []InstanceSummary `json:"instances"`
+	FromCache           bool              `json:"from_cache"`
+	CachedUntil         *time.Time        `json:"cached_until,omitempty"`
 }
 
 // PreflightCheck represents a single preflight validation step.
@@ -90,6 +95,7 @@ type LaunchErrorKind string
 const (
 	ErrKindCapacity  LaunchErrorKind = "capacity"
 	ErrKindRateLimit LaunchErrorKind = "rate_limit"
+	ErrKindBudget    LaunchErrorKind = "budget"
 	ErrKindNetwork   LaunchErrorKind = "network"
 	ErrKindFatal     LaunchErrorKind = "fatal"
 )
@@ -101,6 +107,7 @@ type LaunchError struct {
 	Code         string
 	Message      string
 	OpcRequestID string
+	RetryAfter   time.Duration
 	Err          error
 }
 
@@ -144,6 +151,7 @@ type Client interface {
 	Preflight(ctx context.Context, preset config.Preset) (*PreflightResult, error)
 	TestConnection(ctx context.Context) (*TestConnectionResult, error)
 	Discover(ctx context.Context, region, shape, compartmentID string) (*DiscoverResult, error)
+	DiscoverWithOptions(ctx context.Context, region, shape, compartmentID string, forceRefresh bool) (*DiscoverResult, error)
 }
 
 type ociClient struct {
@@ -153,10 +161,16 @@ type ociClient struct {
 	compute  core.ComputeClient
 	network  core.VirtualNetworkClient
 	identity identity.IdentityClient
+	guard    *RateGuard
 }
 
 // NewClient constructs a live OCI Client from OCIConfig and an optional region override.
 func NewClient(cfg config.OCIConfig, regionOverride string) (Client, error) {
+	return NewClientWithGuard(cfg, regionOverride, nil)
+}
+
+// NewClientWithGuard constructs a live OCI Client protected by an optional global RateGuard.
+func NewClientWithGuard(cfg config.OCIConfig, regionOverride string, guard *RateGuard) (Client, error) {
 	region := strings.TrimSpace(regionOverride)
 	if region == "" {
 		region = strings.TrimSpace(cfg.Region)
@@ -195,7 +209,28 @@ func NewClient(cfg config.OCIConfig, regionOverride string) (Client, error) {
 		compute:  computeClient,
 		network:  networkClient,
 		identity: identityClient,
+		guard:    guard,
 	}, nil
+}
+
+func (c *ociClient) beforeCall(ctx context.Context, category string) error {
+	if c.guard == nil {
+		return nil
+	}
+	return c.guard.Acquire(ctx, category)
+}
+
+func (c *ociClient) observeErr(err error) {
+	if err == nil || c.guard == nil {
+		return
+	}
+	var rgErr *RateGuardError
+	if errors.As(err, &rgErr) {
+		return
+	}
+	if classified := ClassifyLaunchError(err); classified != nil && classified.Kind == ErrKindRateLimit {
+		c.guard.TriggerGlobal429(0)
+	}
 }
 
 func buildSDKClients(cfg config.OCIConfig, region, keyPEM string) (core.ComputeClient, core.VirtualNetworkClient, identity.IdentityClient, error) {
@@ -227,6 +262,14 @@ func buildSDKClients(cfg config.OCIConfig, region, keyPEM string) (core.ComputeC
 		return core.ComputeClient{}, core.VirtualNetworkClient{}, identity.IdentityClient{}, fmt.Errorf("create OCI identity client: %w", err)
 	}
 
+	noRetry := common.NoRetryPolicy()
+	customCfg := common.CustomClientConfiguration{
+		RetryPolicy: &noRetry,
+	}
+	computeClient.SetCustomClientConfiguration(customCfg)
+	networkClient.SetCustomClientConfiguration(customCfg)
+	identityClient.SetCustomClientConfiguration(customCfg)
+
 	return computeClient, networkClient, identityClient, nil
 }
 
@@ -242,7 +285,7 @@ func (c *ociClient) clientsForRegion(region string) (string, core.ComputeClient,
 	return effective, computeClient, networkClient, identityClient, nil
 }
 
-// ClassifyLaunchError classifies an error from LaunchInstance into capacity, rate_limit, network, or fatal.
+// ClassifyLaunchError classifies an error from LaunchInstance into capacity, rate_limit, budget, network, or fatal.
 func ClassifyLaunchError(err error) *LaunchError {
 	if err == nil {
 		return nil
@@ -250,6 +293,25 @@ func ClassifyLaunchError(err error) *LaunchError {
 	var existing *LaunchError
 	if errors.As(err, &existing) {
 		return existing
+	}
+
+	var rgErr *RateGuardError
+	if errors.As(err, &rgErr) {
+		kind := ErrKindFatal
+		switch {
+		case rgErr.Is429:
+			kind = ErrKindRateLimit
+		case rgErr.IsBudget:
+			kind = ErrKindBudget
+		case rgErr.IsCooldown:
+			kind = ErrKindFatal
+		}
+		return &LaunchError{
+			Kind:       kind,
+			Message:    rgErr.Reason,
+			RetryAfter: rgErr.RetryAfter,
+			Err:        err,
+		}
 	}
 
 	if svcErr, ok := common.IsServiceError(err); ok {
@@ -385,9 +447,14 @@ func (c *ociClient) LaunchInstance(ctx context.Context, preset config.Preset, ad
 		return nil, ClassifyLaunchError(err)
 	}
 
+	if err := c.beforeCall(ctx, CategoryLaunch); err != nil {
+		return nil, ClassifyLaunchError(err)
+	}
+
 	req := buildLaunchInstanceRequest(c.cfg.EffectiveCompartment(), preset, ad)
 	resp, err := computeClient.LaunchInstance(ctx, req)
 	if err != nil {
+		c.observeErr(err)
 		return nil, ClassifyLaunchError(err)
 	}
 
@@ -434,7 +501,7 @@ func (c *ociClient) FindAliveInstance(ctx context.Context, compartmentID, displa
 		effectiveCompartment = c.cfg.EffectiveCompartment()
 	}
 
-	instances, err := listAliveInstances(ctx, c.compute, c.network, effectiveCompartment, displayName)
+	instances, err := c.listAliveInstances(ctx, c.compute, c.network, effectiveCompartment, displayName, false, CategoryInstanceCheck)
 	if err != nil {
 		return nil, err
 	}
@@ -442,10 +509,13 @@ func (c *ociClient) FindAliveInstance(ctx context.Context, compartmentID, displa
 		return nil, nil
 	}
 	result := instances[0]
+	pubIP, privIP := c.lookupInstanceIPs(ctx, c.compute, c.network, effectiveCompartment, result.ID, CategoryInstanceCheck)
+	result.PublicIP = pubIP
+	result.PrivateIP = privIP
 	return &result, nil
 }
 
-// WaitForInstanceIP polls GetInstance every 5 seconds until RUNNING (or timeout/cancel),
+// WaitForInstanceIP polls GetInstance every 15 seconds until RUNNING (or timeout/cancel),
 // then queries VNIC attachments to resolve public and private IP addresses.
 func (c *ociClient) WaitForInstanceIP(ctx context.Context, instanceID string, timeout time.Duration) (lifecycleState, publicIP, privateIP string, err error) {
 	waitCtx := ctx
@@ -455,13 +525,35 @@ func (c *ociClient) WaitForInstanceIP(ctx context.Context, instanceID string, ti
 		defer cancel()
 	}
 
+	if timeout == 0 || timeout > waitInstancePollInterval {
+		timer := time.NewTimer(waitInstanceInitialDelay)
+		select {
+		case <-waitCtx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return "", "", "", waitCtx.Err()
+		case <-timer.C:
+		}
+	}
+
 	compartmentID := c.cfg.EffectiveCompartment()
 
 	checkOnce := func() (done bool, state string, checkErr error) {
+		if guardErr := c.beforeCall(waitCtx, CategoryIPWait); guardErr != nil {
+			if errors.Is(guardErr, context.Canceled) || errors.Is(guardErr, context.DeadlineExceeded) {
+				return true, "", guardErr
+			}
+			return false, "", guardErr
+		}
 		resp, getErr := c.compute.GetInstance(waitCtx, core.GetInstanceRequest{
 			InstanceId: common.String(instanceID),
 		})
 		if getErr != nil {
+			c.observeErr(getErr)
 			return false, "", getErr
 		}
 		if resp.Instance.CompartmentId != nil && *resp.Instance.CompartmentId != "" {
@@ -486,7 +578,7 @@ func (c *ociClient) WaitForInstanceIP(ctx context.Context, instanceID string, ti
 		if checkErr != nil {
 			return lifecycleState, "", "", checkErr
 		}
-		publicIP, privateIP = lookupInstanceIPs(waitCtx, c.compute, c.network, compartmentID, instanceID)
+		publicIP, privateIP = c.lookupInstanceIPs(waitCtx, c.compute, c.network, compartmentID, instanceID, CategoryIPWait)
 		return lifecycleState, publicIP, privateIP, nil
 	}
 
@@ -506,7 +598,7 @@ func (c *ociClient) WaitForInstanceIP(ctx context.Context, instanceID string, ti
 				if checkErr != nil {
 					return lifecycleState, "", "", checkErr
 				}
-				publicIP, privateIP = lookupInstanceIPs(waitCtx, c.compute, c.network, compartmentID, instanceID)
+				publicIP, privateIP = c.lookupInstanceIPs(waitCtx, c.compute, c.network, compartmentID, instanceID, CategoryIPWait)
 				return lifecycleState, publicIP, privateIP, nil
 			}
 		}
@@ -515,16 +607,28 @@ func (c *ociClient) WaitForInstanceIP(ctx context.Context, instanceID string, ti
 
 // TestConnection verifies OCI API credentials by fetching tenancy metadata and listing alive instances.
 func (c *ociClient) TestConnection(ctx context.Context) (*TestConnectionResult, error) {
+	if err := c.beforeCall(ctx, CategoryTest); err != nil {
+		return nil, fmt.Errorf("get tenancy: %w", err)
+	}
 	tenancyResp, err := c.identity.GetTenancy(ctx, identity.GetTenancyRequest{
 		TenancyId: common.String(c.cfg.TenancyOCID),
 	})
 	if err != nil {
+		c.observeErr(err)
 		return nil, fmt.Errorf("get tenancy: %w", err)
 	}
 
-	instances, err := listAliveInstances(ctx, c.compute, c.network, c.cfg.EffectiveCompartment(), "")
+	effectiveCompartment := c.cfg.EffectiveCompartment()
+	instances, err := c.listAliveInstances(ctx, c.compute, c.network, effectiveCompartment, "", false, CategoryTest)
 	if err != nil {
 		return nil, fmt.Errorf("list instances: %w", err)
+	}
+	if len(instances) <= testConnectionMaxIPFetch {
+		for i := range instances {
+			pubIP, privIP := c.lookupInstanceIPs(ctx, c.compute, c.network, effectiveCompartment, instances[i].ID, CategoryTest)
+			instances[i].PublicIP = pubIP
+			instances[i].PrivateIP = privIP
+		}
 	}
 
 	return &TestConnectionResult{
@@ -534,46 +638,70 @@ func (c *ociClient) TestConnection(ctx context.Context) (*TestConnectionResult, 
 	}, nil
 }
 
-// Discover queries availability domains, subnets, images, and alive instances for the given region and compartment.
+// Discover queries availability domains, subnets, images, and alive instances for the given region and compartment,
+// using cached results when available.
 func (c *ociClient) Discover(ctx context.Context, region, shape, compartmentID string) (*DiscoverResult, error) {
-	effectiveRegion, computeClient, networkClient, identityClient, err := c.clientsForRegion(region)
-	if err != nil {
-		return nil, err
-	}
+	return c.DiscoverWithOptions(ctx, region, shape, compartmentID, false)
+}
 
+// DiscoverWithOptions queries availability domains, subnets, images, and alive instances for the given
+// region and compartment, returning a cached result unless forceRefresh is true.
+func (c *ociClient) DiscoverWithOptions(ctx context.Context, region, shape, compartmentID string, forceRefresh bool) (*DiscoverResult, error) {
+	effectiveRegion := strings.TrimSpace(region)
+	if effectiveRegion == "" {
+		effectiveRegion = c.region
+	}
+	effectiveShape := strings.TrimSpace(shape)
 	effectiveCompartment := strings.TrimSpace(compartmentID)
 	if effectiveCompartment == "" {
 		effectiveCompartment = c.cfg.EffectiveCompartment()
 	}
 
-	ads, err := listAvailabilityDomains(ctx, identityClient, effectiveCompartment)
+	cacheKey := fmt.Sprintf("%s|%s|%s", effectiveRegion, effectiveShape, effectiveCompartment)
+	if !forceRefresh && c.guard != nil {
+		if cached, ok := c.guard.GetDiscoverCache(cacheKey); ok {
+			return cached, nil
+		}
+	}
+
+	effectiveRegion, computeClient, networkClient, identityClient, err := c.clientsForRegion(effectiveRegion)
+	if err != nil {
+		return nil, err
+	}
+
+	ads, err := c.listAvailabilityDomains(ctx, identityClient, effectiveCompartment, CategoryDiscover)
 	if err != nil {
 		return nil, fmt.Errorf("list availability domains: %w", err)
 	}
 
-	subnets, err := listSubnets(ctx, networkClient, effectiveCompartment)
+	subnets, err := c.listSubnets(ctx, networkClient, effectiveCompartment, CategoryDiscover)
 	if err != nil {
 		return nil, fmt.Errorf("list subnets: %w", err)
 	}
 
-	images, err := listImages(ctx, computeClient, effectiveCompartment, strings.TrimSpace(shape), defaultMaxDiscoveredImages)
+	images, err := c.listImages(ctx, computeClient, effectiveCompartment, effectiveShape, defaultMaxDiscoveredImages, CategoryDiscover)
 	if err != nil {
 		return nil, fmt.Errorf("list images: %w", err)
 	}
 
-	instances, err := listAliveInstances(ctx, computeClient, networkClient, effectiveCompartment, "")
+	instances, err := c.listAliveInstances(ctx, computeClient, networkClient, effectiveCompartment, "", false, CategoryDiscover)
 	if err != nil {
 		return nil, fmt.Errorf("list instances: %w", err)
 	}
 
-	return &DiscoverResult{
+	res := &DiscoverResult{
 		Region:              effectiveRegion,
 		AvailabilityDomains: ads,
 		FaultDomains:        []string{"FAULT-DOMAIN-1", "FAULT-DOMAIN-2", "FAULT-DOMAIN-3"},
 		Subnets:             subnets,
 		Images:              images,
 		Instances:           instances,
-	}, nil
+		FromCache:           false,
+	}
+	if c.guard != nil {
+		c.guard.SetDiscoverCache(cacheKey, res)
+	}
+	return res, nil
 }
 
 // Preflight runs structured validation checks against OCI and the preset configuration before sniping.
@@ -592,9 +720,16 @@ func (c *ociClient) Preflight(ctx context.Context, preset config.Preset) (*Prefl
 	}
 
 	// 1. OCI credentials & tenancy
-	tenancyResp, err := identityClient.GetTenancy(ctx, identity.GetTenancyRequest{
-		TenancyId: common.String(c.cfg.TenancyOCID),
-	})
+	var tenancyResp identity.GetTenancyResponse
+	err := c.beforeCall(ctx, CategoryPreflight)
+	if err == nil {
+		tenancyResp, err = identityClient.GetTenancy(ctx, identity.GetTenancyRequest{
+			TenancyId: common.String(c.cfg.TenancyOCID),
+		})
+		if err != nil {
+			c.observeErr(err)
+		}
+	}
 	if err != nil {
 		checks = append(checks, PreflightCheck{
 			Name:    "OCI Credentials & Tenancy",
@@ -610,7 +745,7 @@ func (c *ociClient) Preflight(ctx context.Context, preset config.Preset) (*Prefl
 	}
 
 	// 2. Region & Availability Domains
-	ads, err := listAvailabilityDomains(ctx, identityClient, effectiveCompartment)
+	ads, err := c.listAvailabilityDomains(ctx, identityClient, effectiveCompartment, CategoryPreflight)
 	if err != nil {
 		checks = append(checks, PreflightCheck{
 			Name:    "Region & Availability Domains",
@@ -657,9 +792,16 @@ func (c *ociClient) Preflight(ctx context.Context, preset config.Preset) (*Prefl
 			Message: "subnet_id is empty",
 		})
 	} else {
-		subnetResp, err := networkClient.GetSubnet(ctx, core.GetSubnetRequest{
-			SubnetId: common.String(preset.SubnetID),
-		})
+		var subnetResp core.GetSubnetResponse
+		err := c.beforeCall(ctx, CategoryPreflight)
+		if err == nil {
+			subnetResp, err = networkClient.GetSubnet(ctx, core.GetSubnetRequest{
+				SubnetId: common.String(preset.SubnetID),
+			})
+			if err != nil {
+				c.observeErr(err)
+			}
+		}
 		if err != nil {
 			checks = append(checks, PreflightCheck{
 				Name:    "Subnet",
@@ -689,9 +831,16 @@ func (c *ociClient) Preflight(ctx context.Context, preset config.Preset) (*Prefl
 			Message: "image_id is empty",
 		})
 	} else {
-		imageResp, err := computeClient.GetImage(ctx, core.GetImageRequest{
-			ImageId: common.String(preset.ImageID),
-		})
+		var imageResp core.GetImageResponse
+		err := c.beforeCall(ctx, CategoryPreflight)
+		if err == nil {
+			imageResp, err = computeClient.GetImage(ctx, core.GetImageRequest{
+				ImageId: common.String(preset.ImageID),
+			})
+			if err != nil {
+				c.observeErr(err)
+			}
+		}
 		if err != nil {
 			checks = append(checks, PreflightCheck{
 				Name:    "Image",
@@ -736,7 +885,7 @@ func (c *ociClient) Preflight(ctx context.Context, preset config.Preset) (*Prefl
 			Message: "display_name is empty",
 		})
 	} else {
-		alive, err := listAliveInstances(ctx, computeClient, networkClient, effectiveCompartment, preset.DisplayName)
+		alive, err := c.listAliveInstances(ctx, computeClient, networkClient, effectiveCompartment, preset.DisplayName, false, CategoryPreflight)
 		if err != nil {
 			checks = append(checks, PreflightCheck{
 				Name:    "Existing Instance",
@@ -789,11 +938,15 @@ func validateSSHAuthorizedKeys(raw string) error {
 	return nil
 }
 
-func listAvailabilityDomains(ctx context.Context, identityClient identity.IdentityClient, compartmentID string) ([]string, error) {
+func (c *ociClient) listAvailabilityDomains(ctx context.Context, identityClient identity.IdentityClient, compartmentID, category string) ([]string, error) {
+	if err := c.beforeCall(ctx, category); err != nil {
+		return nil, err
+	}
 	resp, err := identityClient.ListAvailabilityDomains(ctx, identity.ListAvailabilityDomainsRequest{
 		CompartmentId: common.String(compartmentID),
 	})
 	if err != nil {
+		c.observeErr(err)
 		return nil, err
 	}
 	ads := make([]string, 0, len(resp.Items))
@@ -805,16 +958,20 @@ func listAvailabilityDomains(ctx context.Context, identityClient identity.Identi
 	return ads, nil
 }
 
-func listSubnets(ctx context.Context, networkClient core.VirtualNetworkClient, compartmentID string) ([]SubnetItem, error) {
+func (c *ociClient) listSubnets(ctx context.Context, networkClient core.VirtualNetworkClient, compartmentID, category string) ([]SubnetItem, error) {
 	subnets := make([]SubnetItem, 0)
 	var page *string
 
-	for {
+	for pageNum := 0; pageNum < maxPaginationPages; pageNum++ {
+		if err := c.beforeCall(ctx, category); err != nil {
+			return nil, err
+		}
 		resp, err := networkClient.ListSubnets(ctx, core.ListSubnetsRequest{
 			CompartmentId: common.String(compartmentID),
 			Page:          page,
 		})
 		if err != nil {
+			c.observeErr(err)
 			return nil, err
 		}
 
@@ -850,7 +1007,7 @@ func sortSubnets(subnets []SubnetItem) {
 	})
 }
 
-func listImages(ctx context.Context, computeClient core.ComputeClient, compartmentID, shape string, limit int) ([]ImageItem, error) {
+func (c *ociClient) listImages(ctx context.Context, computeClient core.ComputeClient, compartmentID, shape string, limit int, category string) ([]ImageItem, error) {
 	type timedImage struct {
 		item        ImageItem
 		timeCreated time.Time
@@ -860,7 +1017,10 @@ func listImages(ctx context.Context, computeClient core.ComputeClient, compartme
 	var page *string
 	pageLimit := 100
 
-	for {
+	for pageNum := 0; pageNum < maxPaginationPages; pageNum++ {
+		if err := c.beforeCall(ctx, category); err != nil {
+			return nil, err
+		}
 		req := core.ListImagesRequest{
 			CompartmentId:  common.String(compartmentID),
 			SortBy:         core.ListImagesSortByTimecreated,
@@ -875,6 +1035,7 @@ func listImages(ctx context.Context, computeClient core.ComputeClient, compartme
 
 		resp, err := computeClient.ListImages(ctx, req)
 		if err != nil {
+			c.observeErr(err)
 			return nil, err
 		}
 
@@ -912,17 +1073,27 @@ func listImages(ctx context.Context, computeClient core.ComputeClient, compartme
 	}
 
 	result := make([]ImageItem, len(collected))
-	for i, c := range collected {
-		result[i] = c.item
+	for i, item := range collected {
+		result[i] = item.item
 	}
 	return result, nil
 }
 
-func listAliveInstances(ctx context.Context, computeClient core.ComputeClient, networkClient core.VirtualNetworkClient, compartmentID, displayName string) ([]InstanceSummary, error) {
+func (c *ociClient) listAliveInstances(
+	ctx context.Context,
+	computeClient core.ComputeClient,
+	networkClient core.VirtualNetworkClient,
+	compartmentID, displayName string,
+	withIPs bool,
+	category string,
+) ([]InstanceSummary, error) {
 	instances := make([]InstanceSummary, 0)
 	var page *string
 
-	for {
+	for pageNum := 0; pageNum < maxPaginationPages; pageNum++ {
+		if err := c.beforeCall(ctx, category); err != nil {
+			return nil, err
+		}
 		req := core.ListInstancesRequest{
 			CompartmentId: common.String(compartmentID),
 			Page:          page,
@@ -933,6 +1104,7 @@ func listAliveInstances(ctx context.Context, computeClient core.ComputeClient, n
 
 		resp, err := computeClient.ListInstances(ctx, req)
 		if err != nil {
+			c.observeErr(err)
 			return nil, err
 		}
 
@@ -943,7 +1115,10 @@ func listAliveInstances(ctx context.Context, computeClient core.ComputeClient, n
 			}
 
 			instID := derefString(inst.Id)
-			pubIP, privIP := lookupInstanceIPs(ctx, computeClient, networkClient, compartmentID, instID)
+			var pubIP, privIP string
+			if withIPs {
+				pubIP, privIP = c.lookupInstanceIPs(ctx, computeClient, networkClient, compartmentID, instID, category)
+			}
 
 			instances = append(instances, InstanceSummary{
 				ID:                 instID,
@@ -965,8 +1140,11 @@ func listAliveInstances(ctx context.Context, computeClient core.ComputeClient, n
 	return instances, nil
 }
 
-func lookupInstanceIPs(ctx context.Context, computeClient core.ComputeClient, networkClient core.VirtualNetworkClient, compartmentID, instanceID string) (publicIP, privateIP string) {
+func (c *ociClient) lookupInstanceIPs(ctx context.Context, computeClient core.ComputeClient, networkClient core.VirtualNetworkClient, compartmentID, instanceID, category string) (publicIP, privateIP string) {
 	if instanceID == "" {
+		return "", ""
+	}
+	if err := c.beforeCall(ctx, category); err != nil {
 		return "", ""
 	}
 	attachResp, err := computeClient.ListVnicAttachments(ctx, core.ListVnicAttachmentsRequest{
@@ -974,6 +1152,7 @@ func lookupInstanceIPs(ctx context.Context, computeClient core.ComputeClient, ne
 		InstanceId:    common.String(instanceID),
 	})
 	if err != nil {
+		c.observeErr(err)
 		return "", ""
 	}
 
@@ -987,10 +1166,14 @@ func lookupInstanceIPs(ctx context.Context, computeClient core.ComputeClient, ne
 			continue
 		}
 
+		if err := c.beforeCall(ctx, category); err != nil {
+			break
+		}
 		vnicResp, err := networkClient.GetVnic(ctx, core.GetVnicRequest{
 			VnicId: att.VnicId,
 		})
 		if err != nil {
+			c.observeErr(err)
 			continue
 		}
 		pub := derefString(vnicResp.PublicIp)
